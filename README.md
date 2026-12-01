@@ -9,7 +9,7 @@ A pure-Python (`NumPy` + `SciPy` + `Numba` + `CAMB`) implementation of the KiDS 
 ## Capabilities
 
 - **KV450 Cosmic-Shear Inference:** Full 14-parameter forward model (`omch2`, `ombh2`, `h`, `n_s`, `ln_1e10_A_s`, `A_baryon`, `A_IA`, `delta_c`, `A_c`, `dz1..dz5`) to the 195-point $\xi_\pm$ Gaussian likelihood, with MAP + Hessian, blocked Metropolis MCMC, affine-invariant ensemble sampling, and nested sampling (`dynesty` / `nautilus`).
-- **COSEBIs ($E_n$):** 5- and 20-mode COSEBIs validated against staged KV450 data ([docs/COSEBIS.md](docs/COSEBIS.md)).
+- **COSEBIs ($E_n$):** 5- and 20-mode COSEBIs validated against staged KV450 data ([docs/RESULTS.md](docs/RESULTS.md#6-kv450-cosebis-e_n-validation--posterior)).
 - **KiDS-Legacy Validation:** End-to-end `kidspipe.legacy` COSEBIs verification against the official KiDS-Legacy release ([docs/KIDS_LEGACY_VALIDATION.md](docs/KIDS_LEGACY_VALIDATION.md)).
 - **DR5 Shear-Catalogue Measurement & Map Summaries:** Resumable FITS extraction, prune-aware TreeCorr $\xi_\pm$ across 6 tomographic bins (21 pairs) with bounding-cap chunk pruning and `mmap` streaming, COSEBIs transformation, official-product crosschecks ([docs/DR5_MEASUREMENT_REPORT.md](docs/DR5_MEASUREMENT_REPORT.md)), and shipped DR5 HEALPix weak-lensing map summaries (`nside` 128, 256, 1024 in [runs/dr5_maps/README.md](runs/dr5_maps/README.md)).
 
@@ -149,7 +149,7 @@ Before Track B1–B5, quiet-workstation medians at 4 threads (`runs/bench_t4.jso
 
 ## Scientific Validation Summary
 
-All core numbers come from the repository's self-test and validation suite (`docs/MASTER_MATH_SPEC.md`, `tests/test_e2e.py`, and report docs):
+All core numbers come from the repository's self-test and validation suite ([docs/SCIENCE.md](docs/SCIENCE.md), `tests/test_e2e.py`, and report docs):
 
 | Check | Result |
 |---|---|
@@ -206,15 +206,18 @@ pytest -q -m "not slow"
 
 ## Documentation Guide
 
+See [docs/README.md](docs/README.md) for the complete documentation index.
+
 | Document | Contents |
 |---|---|
+| [docs/SCIENCE.md](docs/SCIENCE.md) | Mathematical specification, physics model (CAMB, HMcode, NLA, Limber, Hankel, COSEBIs), priors, and module map |
 | [docs/USAGE.md](docs/USAGE.md) | CLI commands (`check`, `loglike`, `map`, `mcmc`, `nested`, `bench`), MPI, Python API |
-| [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) & [docs/COLAB.md](docs/COLAB.md) | Supported Python / CAMB / NumPy versions and Colab workflow |
-| [docs/RESULTS.md](docs/RESULTS.md) | KV450 $\xi_\pm$ MAP, blocked MCMC, nested sampling, and sensitivity analysis |
-| [docs/COSEBIS.md](docs/COSEBIS.md) & [docs/KIDS_LEGACY_VALIDATION.md](docs/KIDS_LEGACY_VALIDATION.md) | COSEBIs validation and official KiDS-Legacy crosschecks |
-| [docs/DR5_MEASUREMENT_REPORT.md](docs/DR5_MEASUREMENT_REPORT.md) & [runs/dr5_maps/README.md](runs/dr5_maps/README.md) | DR5 extraction, TreeCorr $\xi_\pm$, COSEBIs, verification gates, and DR5 HEALPix map summaries (`nside` 128, 256, 1024) |
+| [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) & [docs/COLAB.md](docs/COLAB.md) | Supported Python / CAMB / NumPy versions and Google Colab workflow |
+| [docs/RESULTS.md](docs/RESULTS.md) | KV450 $\xi_\pm$ & COSEBIs ($E_n$) MAP, blocked MCMC, nested sampling, and systematic sensitivity |
+| [docs/KIDS_LEGACY_VALIDATION.md](docs/KIDS_LEGACY_VALIDATION.md) | Validation of `kidspipe.legacy` COSEBIs against the official KiDS-Legacy release |
+| [docs/DR5_MEASUREMENT_REPORT.md](docs/DR5_MEASUREMENT_REPORT.md) & [runs/dr5_maps/README.md](runs/dr5_maps/README.md) | DR5 extraction, TreeCorr $\xi_\pm$, COSEBIs, verification checks, and DR5 HEALPix map summaries (`nside` 128, 256, 1024) |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Baseline benchmarks, stage breakdowns, thread scaling, and accuracy budgets |
-| [docs/DESIGN.md](docs/DESIGN.md), [docs/MASTER_MATH_SPEC.md](docs/MASTER_MATH_SPEC.md), [`docs/interface_notes/`](docs/interface_notes) | Software architecture, mathematical specification, and interface decisions |
+| [docs/PIPELINE_ARCHITECTURE_COMPARISON.pdf](docs/PIPELINE_ARCHITECTURE_COMPARISON.pdf) | Technical architecture comparison against `kcap` / CosmoSIS |
 | [data/README.md](data/README.md) & [scripts/README.md](scripts/README.md) | Shipped data inventory and driver script execution order |
 
 ---

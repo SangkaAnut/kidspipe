@@ -1,120 +1,67 @@
-# Supported versions and what changes between them
+# Version Compatibility & Numerical Stability
 
-kidspipe was developed and validated with Python 3.12, numpy 1.26.4, scipy 1.13.1, numba 0.59.1, CAMB 1.5.8,
-TreeCorr 5.1.4 and astropy 6.1.0 (the "workstation" environment). Google Colab now ships Python 3.13, numpy 2.4.6,
-scipy 1.16.3, numba 0.64.0 and astropy 7.2.3, and `pip install camb` gives CAMB 2.0.5. Both environments are
-supported:
+`kidspipe` was developed with Python 3.12, NumPy 1.26.4, SciPy 1.13.1, Numba 0.59.1, CAMB 1.5.8, TreeCorr 5.1.4, and Astropy 6.1.0, and is also validated on modern Google Colab toolchains (Python 3.13, NumPy 2.4.6, SciPy 1.16.3, Numba 0.64.0, Astropy 7.2.3, CAMB 2.0.5).
 
-| package | supported | tested |
+| Package | Supported | Tested |
 |---|---|---|
-| Python | 3.10 - 3.13 | 3.12.4 (workstation), 3.13.18 (Colab-like) |
-| numpy | 1.26, 2.x | 1.26.4, 2.4.6 |
-| numba | >= 0.59 (numpy 2.x needs >= 0.60) | 0.59.1, 0.64.0 |
+| Python | 3.10 – 3.13 | 3.12.4 (workstation), 3.13.18 (Colab-like) |
+| NumPy | 1.26, 2.x | 1.26.4, 2.4.6 |
+| Numba | $\ge 0.59$ (NumPy 2.x needs $\ge 0.60$) | 0.59.1, 0.64.0 |
 | CAMB | 1.5.8, 2.x | 1.5.8, 2.0.5 |
-| TreeCorr | >= 5.1 | 5.1.4 |
+| TreeCorr | $\ge 5.1$ | 5.1.4 |
 
-## Code changes made for numpy 2 and CAMB 2
+---
 
-* `np.trapz` no longer exists in numpy 2.4. All uses go through `kidspipe._compat.trapezoid`
-  (`np.trapezoid` where available, else `np.trapz`).
-* No CAMB call needed changing. The CAMB 2.0 release notes name no removed function among those kidspipe uses
-  (`CAMBparams`, `set_params`, `set_cosmology`, `InitPower.set_params`, `set_matter_power`, `get_results`,
-  `get_linear_matter_power_spectrum`, `get_matter_power_spectrum`, `get_sigma8_0`, `Halofit`, `config.ThreadNum`).
+## NumPy 2 & CAMB 2 Support
 
-## Numerical differences, CAMB 1.5.8 (numpy 1.26.4) against CAMB 2.0.5 (numpy 2.4.6)
+- **NumPy 2 trapezoid rule:** `np.trapz` was removed in NumPy 2.4; all integrations route through `kidspipe._compat.trapezoid`.
+- **CAMB 2.0 API:** All CAMB interfaces used by `kidspipe` (`CAMBparams`, `set_params`, `set_cosmology`, `InitPower.set_params`, `set_matter_power`, `get_results`, `get_linear_matter_power_spectrum`, `get_matter_power_spectrum`, `get_sigma8_0`, `Halofit`, `config.ThreadNum`) remain unchanged in CAMB 2.x.
 
-CAMB 2.0 changed several defaults:
-* a higher internal accuracy target (`AccuracyTarget = 1`);
-* the PRIMAT 2024 BBN helium table (YHe lower by about 2e-4);
-* the `recfast_cosmorec` recombination fit;
-* in 2.0.3, the mapping from `mnu` to Omega_nu h^2.
+---
 
-The same points were evaluated in both environments with `benchmarks/camb_version_compare.py`. Results are in
-`runs/compat/points_camb1.5.8_numpy1.26.4.npz` and `runs/compat/points_camb2.0.5_numpy2.4.6.npz`.
+## Numerical Differences: CAMB 1.5.8 vs CAMB 2.0.5
 
-**KV450 points:** 16 in total, namely the test, scan and start presets, the MAP, and 12 samples of the production chain.
+CAMB 2.0 updated several internal physics defaults:
+- higher internal accuracy target (`AccuracyTarget = 1`);
+- PRIMAT 2024 BBN helium table ($Y_{\mathrm{He}}$ lower by $\sim 2\times 10^{-4}$);
+- `recfast_cosmorec` recombination fit;
+- updated $m_\nu \to \omega_\nu$ conversion in CAMB 2.0.3.
 
-| quantity | CAMB 2.0.5 minus CAMB 1.5.8 |
+Cross-environment checks (`benchmarks/camb_version_compare.py`, stored in `runs/compat/`) across 16 KV450 points (presets, MAP, 12 chain samples) and the 10 highest-posterior KiDS-Legacy rows show:
+
+| Observable | CAMB 2.0.5 minus CAMB 1.5.8 |
 |---|---|
-| chi2, exact CAMB linear spectrum (HMcode non-linear) | at most 0.0057 in absolute value (mean +0.0006) |
-| chi2 at the MAP | 181.8742 -> 181.8759 |
-| sigma8 | at most 9.7e-5 relative (mean +2.4e-5) |
-| chi2 at the spec test cosmology (`kidspipe check`) | 196.104 -> 196.104 (anchor 196.06, tolerance 0.5) |
-| sigma8 at the spec test cosmology | 0.709092 -> 0.709117 (anchor 0.709092) |
-| amplitude scan, spec s4.2 | at most 0.01 per point; all within the 1.0 tolerance |
-| HMcode against CAMB `mead` (Delta chi2) | at most 0.017 under both versions (unchanged) |
+| KV450 $\chi^2$ (exact CAMB $P_{\mathrm{lin}}$, HMcode $P_{\mathrm{nl}}$) | $\le 0.0057$ abs (mean $+0.0006$) |
+| KV450 $\chi^2$ at the MAP | $181.8742 \to 181.8759$ |
+| KV450 $\sigma_8$ | $\le 9.7\times 10^{-5}$ rel (mean $+2.4\times 10^{-5}$) |
+| KV450 `test` preset (`kidspipe check`) | $\chi^2$: $196.104 \to 196.104$ (anchor `196.06`); $\sigma_8$: $0.709092 \to 0.709117$ |
+| KV450 HMcode vs CAMB `mead` ($\Delta\chi^2$) | $\le 0.017$ under both versions |
+| KiDS-Legacy $E_n$ ($n = 1\text{–}6$, 126 pts) | $\le 0.0021$ abs in $\chi^2$; best-row $\chi^2$: $127.2336 \to 127.2336$ |
 
-**KiDS-Legacy COSEBIs:** the 10 highest-posterior rows of the official chain.
+### Version-Matched Linear Transfer Emulators
 
-| quantity | CAMB 2.0.5 minus CAMB 1.5.8 |
-|---|---|
-| chi2 of E_n 1-6 (126 points) | at most 0.0021 in absolute value |
-| chi2 at the best-posterior row (step D) | 127.2336 -> 127.2336 (release 127.23) |
-| sigma8 | -1.8e-4 relative (closer to the official chain's sigma8) |
+Because the transfer emulator reproduces the CAMB release it was trained on, two version-matched artefacts ship in `data/emulator/` and are auto-selected by `kidspipe.paths.emulator_artefact()` (overridable via `$KIDSPIPE_EMULATOR`):
 
-**Linear-transfer emulator: one artefact per CAMB major version.** The emulator reproduces the CAMB of its training
-set, so an artefact trained with one CAMB drifts from the exact spectrum of another. Two artefacts ship, with the same
-design (box, Sobol seeds, 1435 training + 256 test runs, 64 + 10 PCA components), and the pipeline loads the one that
-matches the installed CAMB major version (`kidspipe.paths.emulator_artefact`; `$KIDSPIPE_EMULATOR` overrides):
+| Artefact | Trained With | Held-Out Error vs Dense CAMB ($P_{\mathrm{lin}}$, $k_h < 10$, $z \le 3$) | Max $|\Delta\ln\mathcal{L}|$ across 16 KV450 Points |
+|---|---|---|---|
+| `transfer_emulator_v1.npz` | CAMB 1.5.8 | max `1.83e-3` / p99 `1.08e-3` / median `9.8e-5` | `5.8e-4` (with CAMB 1.5.8) |
+| `transfer_emulator_v1_camb2.npz` | CAMB 2.0.5 | max `1.62e-3` / p99 `1.38e-3` / median `1.6e-4` ($\sigma_8$ within `1.3e-5`) | `5.7e-4` (with CAMB 2.0.5; $\Delta\chi^2 = 0.0011$) |
 
-| artefact | trained with | held-out max / p99 / median error against dense CAMB (P_lin, k_h < 10, z <= 3) |
+Using a CAMB 1.x artefact under CAMB 2.0.5 introduces up to $1.6\%$ error in $P_{\mathrm{lin}}$ at the low-$\omega_c$ corner ($|\Delta\ln\mathcal{L}| \le 3.3\times 10^{-3}$). If a newer CAMB 2.x release triggers a version-stamp warning, retrain with `scripts/train_emulator.py`.
+
+---
+
+## Anchor Tests & Bitwise Determinism
+
+- **CAMB-versioned anchors:** Precision tests in `tests/test_linear.py`, `tests/test_nonlinear.py`, and `tests/test_e2e.py` compare against CAMB 1.5.8 anchors (`anchors_test_cosmology.json`) under CAMB 1.x and CAMB 2.0.5 anchors (`data/validation/anchors_camb2.json`, generated by `benchmarks/measure_camb2_anchors.py`) under CAMB $\ge 2$, keeping unchanged tolerances.
+- **Numba $\ge 0.60$ determinism:** `fastmath` without `reassoc` prevents LLVM floating-point reassociation inside `theory/hmcode.py`, guaranteeing bitwise-identical $P_{\mathrm{nl}}$ across thread counts, memory layouts, and redshift ordering on both Numba 0.59 and 0.64.
+- **OpenBLAS thread oversubscription:** PyPI `numpy` wheels bundle OpenBLAS, which spawns one thread per core for small matrix products unless bounded (which can slow emulator calls from ~3 ms to ~22 ms on 22-core hosts). The `kidspipe` CLI and `tests/conftest.py` default `OMP_NUM_THREADS=4` when unset; Python API users on many-core hosts should set `OMP_NUM_THREADS` (or `OPENBLAS_NUM_THREADS=1`) before importing `numpy`.
+
+---
+
+## Verified Full-Suite Test Runs
+
+| Environment | Result | Notes |
 |---|---|---|
-| `data/emulator/transfer_emulator_v1.npz` | CAMB 1.5.8 | 1.83e-3 / 1.08e-3 / 9.8e-5 |
-| `data/emulator/transfer_emulator_v1_camb2.npz` | CAMB 2.0.5 | 1.62e-3 / 1.38e-3 / 1.6e-4; sigma8 within 1.3e-5 |
-
-The acceptance target is 2e-3; both artefacts meet it. Validation and the training logs are in
-`runs/emulator_train/validation.json` and `runs/emulator_train_camb2/{validation.json,train.log}`. Training the CAMB 2.0.5
-artefact took 28 min with 20 workers.
-
-Against exact CAMB at the 16 KV450 points, the largest |Delta ln L| of the emulator is:
-
-| | CAMB 1.5.8 | CAMB 2.0.5 |
-|---|---|---|
-| CAMB-1.5.8 artefact | 5.8e-4 | 3.3e-3 (wrong pairing; P_lin up to 1.6 % off at the low-omch2 corner of the box) |
-| CAMB-2.0.5 artefact | - | 5.7e-4 (Delta chi2 0.0011) |
-
-(`runs/compat/points_camb2.0.5_numpy2.4.6_emulator-camb2.npz`.) A CAMB release after 2.0.5 still loads the CAMB-2
-artefact and warns at load time if its exact version differs from the training stamp; retrain with
-`scripts/train_emulator.py` (it writes the artefact for the installed major version) if that warning appears.
-
-## Tests that depend on the CAMB version
-
-The spec-anchor tests (`tests/test_linear.py::test_spec_sanity_point`, `::test_vs_spec_anchor_test_cosmology`,
-`tests/test_nonlinear.py::test_spec_anchor_pnl`, `tests/test_e2e.py::test_derived_quantities_test_cosmology`) assert values
-at tolerances down to 1e-9. The spec anchors were made with CAMB 1.x. Under CAMB >= 2 the same tests compare with values
-measured by the same code under CAMB 2.0.5 (`data/validation/anchors_camb2.json`, `benchmarks/measure_camb2_anchors.py`,
-`tests/_anchors.py`), **with unchanged tolerances**. The largest moves from the CAMB 1.5.8 values: P_lin(k = 0.1005) +2.1e-4,
-P_nl(k = 1.003) +9.7e-5, omega_nu h^2 +5.1e-5, sigma8 and S8 +3.5e-5. A CAMB 2.x release that moves them again would make
-these tests fail; re-measure with the benchmark script after checking the change.
-
-## numba >= 0.60: bitwise determinism of the HMcode kernels
-
-With numba 0.64, `fastmath=True` let LLVM reassociate sums inside the HMcode kernels differently depending on memory
-alignment, so results changed by about 1 ulp with the thread count or the order of the redshifts. The kernels now use
-fastmath without `reassoc`. They are again bitwise identical across thread counts, input layout and redshift order, on
-numba 0.59 and 0.64. This changes P_nl by at most 2e-14 relative, with no measurable speed change.
-
-## BLAS threads with pip's numpy (OpenBLAS)
-
-pip's numpy ships OpenBLAS, which by default starts one thread per core even for small matrix products. On a 22-core
-machine this made one emulator evaluation take about 22 ms instead of 3 ms (best of 30). Anaconda's numpy, which uses
-MKL, and 2-8 vCPU Colab runtimes are not affected. The `kidspipe` CLI sets `OMP_NUM_THREADS=4` unless it is already
-set, and OpenBLAS honours that; the tests do the same (`tests/conftest.py`). When calling the Python API on a many-core
-machine, set `OMP_NUM_THREADS` (or `OPENBLAS_NUM_THREADS`) before importing numpy.
-
-## Test suite
-
-The full suite, slow tests included, was run on a fresh `git clone` of the repository in both environments
-(2026-11-21):
-
-| environment | result |
-|---|---|
-| Python 3.13.18, numpy 2.4.6, scipy 1.16.3, numba 0.64.0, CAMB 2.0.5 (Colab versions; `pip install -e ".[all]"`; commit 89aed45) | 398 passed, 7 skipped |
-| Python 3.12.4, numpy 1.26.4, scipy 1.13.1, numba 0.59.1, CAMB 1.5.8 (workstation, with mpi4py; commit 520e5f2) | 404 passed, 1 skipped |
-
-Skipped tests:
-* the raw DR5 chunk files (346 MB) are not shipped, so the chunk-level exactness test skips;
-* the six MPI tests skip without mpi4py and `mpirun`, which are not installed on Colab;
-* tests marked `timing` run only on machines with at least 16 cores, so they were included here but skip on Colab.
-
-Python 3.10 and 3.11 are allowed by `pyproject.toml` but were not tested.
+| Python 3.13.18, NumPy 2.4.6, SciPy 1.16.3, Numba 0.64.0, CAMB 2.0.5 | `398 passed, 7 skipped` | Skips 6 MPI tests (no `mpi4py`) and raw DR5 chunk test |
+| Python 3.12.4, NumPy 1.26.4, SciPy 1.13.1, Numba 0.59.1, CAMB 1.5.8 (with `mpi4py`) | `404 passed, 1 skipped` | Skips unshipped raw DR5 chunk test |
