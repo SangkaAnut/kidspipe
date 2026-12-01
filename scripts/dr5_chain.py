@@ -154,6 +154,8 @@ class Cfg:
         self.threads = int(a.threads) if a.threads else (os.cpu_count() or 1)
         self.dry = bool(a.dry_run)
         self.nchunks = int(a.nchunks)
+        self.no_prune = bool(getattr(a, "no_prune", False))
+        self.mmap = bool(getattr(a, "mmap", False))
         self.meas = self.runs / "dr5_measure"
         self.b15 = self.meas / "xi_unordered" / "b1.5"
         self.chunks = self.meas / "xi_chunked"
@@ -238,29 +240,135 @@ def chunk_total(p, nchunks: int) -> int:
     return nchunks * (nchunks + 1) // 2 if p[0] == p[1] else nchunks * nchunks
 
 
+_TMAX_ARCMIN = 300.0
+_SKIP_THRESHOLD_RAD = math.radians(_TMAX_ARCMIN / 60.0) * (1.0 + 1e-9) + 1e-12
+
+
+def _angdist(u, v) -> float:
+    """Kahan great-circle angular separation (rad) between 3D unit vectors ``u`` and ``v``."""
+    du = math.sqrt((u[0] - v[0]) ** 2 + (u[1] - v[1]) ** 2 + (u[2] - v[2]) ** 2)
+    su = math.sqrt((u[0] + v[0]) ** 2 + (u[1] + v[1]) ** 2 + (u[2] + v[2]) ** 2)
+    return 2.0 * math.atan2(du, su)
+
+
+def _can_skip_cap_pair(cap_a: dict, cap_b: dict) -> bool:
+    if cap_a.get("empty", False) or ("nobj" in cap_a and int(cap_a["nobj"]) == 0):
+        return True
+    if cap_b.get("empty", False) or ("nobj" in cap_b and int(cap_b["nobj"]) == 0):
+        return True
+    ca = (float(cap_a["centre"][0]), float(cap_a["centre"][1]), float(cap_a["centre"][2]))
+    cb = (float(cap_b["centre"][0]), float(cap_b["centre"][1]), float(cap_b["centre"][2]))
+    min_dist = _angdist(ca, cb) - float(cap_a["radius_rad"]) - float(cap_b["radius_rad"])
+    return min_dist > _SKIP_THRESHOLD_RAD
+
+
+def expected_active_chunk_pairs(cfg: Cfg, p: tuple[int, int]) -> set[tuple[int, int]] | None:
+    """Expected active (non-pruned) chunk-pairs for tomographic pair ``p``, or ``None`` if unavailable/disabled."""
+    if cfg.no_prune:
+        return None
+    nc = cfg.nchunks
+    bi, bj = int(p[0]), int(p[1])
+    all_pairs = {(ci, cj) for ci in range(nc) for cj in range(ci if bi == bj else 0, nc)}
+
+    mpath = cfg.chunks / "manifest.json"
+    if mpath.is_file():
+        try:
+            data = json.loads(mpath.read_text())
+            if isinstance(data, dict) and data.get("nchunks") == nc and not isinstance(data.get("nchunks"), bool):
+                azp = data.get("analytically_zero_pairs")
+                key = pname(p)
+                if isinstance(azp, dict) and key in azp and isinstance(azp[key], list):
+                    zero_pairs: set[tuple[int, int]] = set()
+                    for ab in azp[key]:
+                        if not isinstance(ab, (list, tuple)) or len(ab) != 2:
+                            raise ValueError("invalid chunk pair entry")
+                        zero_pairs.add((int(ab[0]), int(ab[1])))
+                    return all_pairs - zero_pairs
+        except (OSError, ValueError, TypeError):
+            pass
+
+    cpath = cfg.chunks / "chunk_caps.json"
+    if cpath.is_file():
+        try:
+            data = json.loads(cpath.read_text())
+            if (isinstance(data, dict)
+                    and data.get("version") == 1 and not isinstance(data.get("version"), bool)
+                    and data.get("nchunks") == nc and not isinstance(data.get("nchunks"), bool)):
+                bins = data.get("bins")
+                if isinstance(bins, dict):
+                    e1 = bins.get(str(bi))
+                    e2 = bins.get(str(bj))
+                    if isinstance(e1, dict) and isinstance(e2, dict):
+                        caps1 = e1.get("caps")
+                        caps2 = e2.get("caps")
+                        if (isinstance(caps1, list) and isinstance(caps2, list)
+                                and len(caps1) == nc and len(caps2) == nc):
+                            return {
+                                (ci, cj) for (ci, cj) in all_pairs
+                                if not _can_skip_cap_pair(caps1[ci], caps2[cj])
+                            }
+        except (OSError, ValueError, TypeError, KeyError, IndexError):
+            pass
+
+    return None
+
+
+def chunk_progress(cfg: Cfg, p) -> tuple[int, int, float, bool]:
+    """Return ``(n_done, n_expected, work_frac, is_complete)`` against active chunk-pairs when known."""
+    active = expected_active_chunk_pairs(cfg, p)
+    d = chunk_dir(cfg, p)
+    present: set[tuple[int, int]] = set()
+    if d.is_dir():
+        for f in d.glob("c*.npz"):
+            parts = f.stem[1:].split("_")
+            if len(parts) != 2:
+                continue
+            try:
+                present.add((int(parts[0]), int(parts[1])))
+            except ValueError:
+                continue
+
+    nc = cfg.nchunks
+    table = _W_AUTO if p[0] == p[1] else _W_CROSS
+    if active is not None:
+        done_pairs = present & active
+        n_done = len(done_pairs)
+        n_expected = len(active)
+        is_complete = n_done >= n_expected
+        if is_complete:
+            return n_done, n_expected, 1.0, True
+        if nc == NCHUNKS:
+            tot = sum(table.get(ab, 0.0) for ab in active)
+            if tot > 0.0:
+                w = sum(table.get(ab, 0.0) for ab in done_pairs)
+                return n_done, n_expected, min(w / tot, 0.999), False
+        return n_done, n_expected, min(n_done / n_expected, 0.999), False
+
+    all_pairs = {(ci, cj) for ci in range(nc) for cj in range(ci if p[0] == p[1] else 0, nc)}
+    done_pairs = present & all_pairs
+    n_done = len(done_pairs)
+    n_expected = chunk_total(p, nc)
+    is_complete = n_done >= n_expected
+    if is_complete:
+        return n_done, n_expected, 1.0, True
+    if nc == NCHUNKS:
+        tot = sum(table.values())
+        w = sum(table.get(ab, 0.0) for ab in done_pairs)
+        return n_done, n_expected, min(w / tot, 0.999), False
+    return n_done, n_expected, n_done / n_expected, False
+
+
 def chunks_done(cfg: Cfg, p) -> tuple[int, float]:
     """(number of finished chunk-pairs, fraction of the pair's work they represent)."""
-    d = chunk_dir(cfg, p)
-    if not d.is_dir():
-        return 0, 0.0
-    table = _W_AUTO if p[0] == p[1] else _W_CROSS
-    tot = sum(table.values())
-    n, w = 0, 0.0
-    for f in d.glob("c*.npz"):
-        n += 1
-        try:
-            a, b = (int(x) for x in f.stem[1:].split("_"))
-        except ValueError:
-            continue
-        w += table.get((a, b), 0.0)
-    total = chunk_total(p, cfg.nchunks)
-    if n >= total:
-        return n, 1.0
-    return n, min(w / tot, 0.999) if cfg.nchunks == NCHUNKS else n / total
+    n_done, _n_expected, work_frac, _is_complete = chunk_progress(cfg, p)
+    return n_done, work_frac
 
 
-def bins_present(work: Path) -> list[int]:
-    return [b for b in range(1, NBIN + 1) if (work / f"bin{b - 1}.npz").is_file()]
+def bins_present(work: Path, mmap: bool = False) -> list[int]:
+    return [
+        b for b in range(1, NBIN + 1)
+        if (work / f"bin{b - 1}.npz").is_file() or (mmap and (work / f"bin{b - 1}" / "ra.npy").is_file())
+    ]
 
 
 def free_gb(path: Path) -> float:
@@ -459,7 +567,7 @@ def cmd_status(cfg: Cfg, st: dict) -> int:
     cat_ok, cat_msg = verify_catalogue(cfg.catalogue)
     gz_msg = f"{gz.stat().st_size / 1e9:.2f} GB" if gz.is_file() else "absent"
     print(f"\n[download] fits: {'OK' if cat_ok else 'missing/incomplete'} ({cat_msg}); gz: {gz_msg}")
-    present = bins_present(cfg.work)
+    present = bins_present(cfg.work, mmap=cfg.mmap)
     info_ok = (cfg.work / "extract_info.json").is_file()
     extract_done = len(present) == NBIN and info_ok
     print(f"[extract]  per-bin npz: {len(present)}/{NBIN}" + ("  extract_info.json present" if info_ok else "  extract_info.json MISSING"))
@@ -473,17 +581,16 @@ def cmd_status(cfg: Cfg, st: dict) -> int:
     for p in PAIRS:
         d15 = b15_ok(b15_file(cfg, p))
         e15 = 0.0 if d15 else est_b15_s(cfg, st, p)
-        nd, fr = chunks_done(cfg, p)
-        tot = chunk_total(p, cfg.nchunks)
-        eex = 0.0 if nd >= tot else est_exact_s(cfg, st, p)
+        nd, nexp, fr, complete = chunk_progress(cfg, p)
+        eex = 0.0 if complete else est_exact_s(cfg, st, p)
         asm = (cfg.chunks / "assembled" / "ns" / f"{pname(p)}.npz").is_file()
         t15 += e15
         tex += eex
         n15 += d15
-        nex += nd >= tot
+        nex += complete
         nas += asm
-        print(f"{pname(p):<11}{'done' if d15 else '-':>6}{('' if d15 else hms(e15)):>9}   {f'{nd}/{tot}':>14}{fr * 100:6.0f}%"
-              f"{('' if nd >= tot else hms(eex)):>10}   {'yes' if asm else '-':>9}")
+        print(f"{pname(p):<11}{'done' if d15 else '-':>6}{('' if d15 else hms(e15)):>9}   {f'{nd}/{nexp}':>14}{fr * 100:6.0f}%"
+              f"{('' if complete else hms(eex)):>10}   {'yes' if asm else '-':>9}")
     print(f"\nb1.5 pairs   {n15}/21 done, estimated {t15 / 3600:.1f} h left -> {math.ceil(t15 / 3600 / a.session_hours) if t15 else 0} session(s) of {a.session_hours:g} h")
     print(f"exact pairs  {nex}/21 complete, estimated {tex / 3600:.1f} h left -> {math.ceil(tex / 3600 / a.session_hours) if tex else 0} session(s) of {a.session_hours:g} h; assembled {nas}/21")
     print("\nproducts")
@@ -787,7 +894,7 @@ def clean_part_files(cfg: Cfg, p) -> None:
 def cmd_exact(cfg: Cfg, st: dict) -> int:
     a = cfg.a
     want = parse_pairs(a.pairs)
-    pending = [p for p in want if chunks_done(cfg, p)[0] < chunk_total(p, cfg.nchunks) or a.force]
+    pending = [p for p in want if not chunk_progress(cfg, p)[3] or a.force]
     tot_est = sum(est_exact_s(cfg, st, p) for p in pending)
     v0 = cfg.virtual
     print(f"exact: {len(want) - len(pending)}/{len(want)} pairs complete, {len(pending)} to do, threads={cfg.threads}, "
@@ -795,7 +902,7 @@ def cmd_exact(cfg: Cfg, st: dict) -> int:
     if not pending:
         return 0
     if not cfg.dry:
-        miss = [b for b in sorted({b for p in pending for b in p}) if b not in bins_present(cfg.work)]
+        miss = [b for b in sorted({b for p in pending for b in p}) if b not in bins_present(cfg.work, mmap=cfg.mmap)]
         if miss:
             print(f"ERROR: per-bin file(s) for bin(s) {miss} missing in {cfg.work}. Run `dr5_chain.py extract` first.", file=sys.stderr)
             return 1
@@ -822,26 +929,29 @@ def cmd_exact(cfg: Cfg, st: dict) -> int:
                 break
             timeout = rem
         ram_warning(kind(p))
-        nd0, fr0 = chunks_done(cfg, p)
+        nd0, nexp0, fr0, _ = chunk_progress(cfg, p)
         argv = py("dr5_measure_xi_chunked.py", "--all", "--pairs", f"{p[0]}-{p[1]}", *exact_args(cfg), "--threads", cfg.threads,
                   "--bin-slop", 0, "--angle-slop", 0)
+        if cfg.no_prune:
+            argv.append("--no-prune")
+        if cfg.mmap:
+            argv.append("--mmap")
         if a.force:
             argv.append("--force")
-        rc, wall, timed_out = run_cmd(cfg, argv, f"exact {pname(p)}  ({nd0}/{chunk_total(p, cfg.nchunks)} chunk-pairs present, est {hms(est)} left)",
+        rc, wall, timed_out = run_cmd(cfg, argv, f"exact {pname(p)}  ({nd0}/{nexp0} chunk-pairs present, est {hms(est)} left)",
                                       timeout=timeout, env=env, est_s=est)
         if cfg.dry:
             continue
         clean_part_files(cfg, p)
-        nd1, fr1 = chunks_done(cfg, p)
-        complete = nd1 >= chunk_total(p, cfg.nchunks)
+        nd1, nexp1, fr1, complete = chunk_progress(cfg, p)
         rec = {"wall_s": wall, "threads": cfg.threads, "rc": rc, "timed_out": timed_out, "complete": complete,
-               "chunks_before": nd0, "chunks_after": nd1, "end": time.strftime("%Y-%m-%d %H:%M:%S")}
+               "chunks_before": nd0, "chunks_after": nd1, "chunks_expected": nexp1, "end": time.strftime("%Y-%m-%d %H:%M:%S")}
         if (timed_out or rc == 0) and fr1 - fr0 > 0.05:
             rec["factor"] = wall * cfg.threads / (REF_EXACT_H[p] * 3600 * REF_THREADS * (fr1 - fr0))
         st.setdefault("records", {}).setdefault("exact", {})[pname(p)] = rec
         save_state(cfg, st)
         if timed_out:
-            print(f"{pname(p)}: stopped at the deadline with {nd1}/{chunk_total(p, cfg.nchunks)} chunk-pairs (resumes from there)")
+            print(f"{pname(p)}: stopped at the deadline with {nd1}/{nexp1} chunk-pairs (resumes from there)")
             stopped = True
             break
         if rc != 0 or not complete:
@@ -858,7 +968,7 @@ def cmd_exact(cfg: Cfg, st: dict) -> int:
         left_est = sum(est_exact_s(cfg, st, p) for p in order)
         print(f"[dry-run] exact: this budget covers {hms(cfg.virtual - v0)} of {hms(left_est)} estimated work")
         return EXIT_BUDGET if left_est > cfg.virtual - v0 + 1 else 0
-    left = [p for p in want if chunks_done(cfg, p)[0] < chunk_total(p, cfg.nchunks)]
+    left = [p for p in want if not chunk_progress(cfg, p)[3]]
     note_step(cfg, st, "exact", "done" if not left else "partial", pairs_complete=len(want) - len(left))
     if failed:
         return 1
@@ -871,7 +981,7 @@ def cmd_exact(cfg: Cfg, st: dict) -> int:
 
 def cmd_assemble(cfg: Cfg, st: dict) -> int:
     if not cfg.dry:
-        miss = [pname(p) for p in PAIRS if chunks_done(cfg, p)[0] < chunk_total(p, cfg.nchunks)]
+        miss = [pname(p) for p in PAIRS if not chunk_progress(cfg, p)[3]]
         if miss:
             print(f"ERROR: {len(miss)} pair(s) still incomplete ({', '.join(miss)}); run `exact` first.", file=sys.stderr)
             return 1
@@ -1037,6 +1147,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--hard-deadline", action="store_true", help="measure: also kill a b1.5 pair at the deadline (loses that pair; default: only the estimate gates starts)")
     g.add_argument("--no-kill", action="store_true", help="exact: only start pairs whose estimate fits, never stop a pair at the deadline")
     g.add_argument("--min-start-min", type=float, default=15.0, help="exact: do not start a pair with less budget than this (default 15 min)")
+    g.add_argument("--no-prune", action="store_true", help="exact: disable bounding-cap chunk-pair pruning (compute all chunk-pairs)")
+    g.add_argument("--mmap", action="store_true", help="exact: memory-map uncompressed bin{k}/*.npy arrays instead of reading bin*.npz")
     g.add_argument("--nchunks", type=int, default=NCHUNKS, help=argparse.SUPPRESS)
     g = ap.add_argument_group("download / status / plots / all")
     g.add_argument("--url", default=paths.CATALOGUE_URL)

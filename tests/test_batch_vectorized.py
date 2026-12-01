@@ -25,7 +25,8 @@ BASELINE_NPZ = Path("/home/anut/kidspipe_sync/runs/agent_reports/baseline_mu_64.
 def _in_box_sobol_thetas(n: int = 64, seed: int = 11) -> np.ndarray:
     """Deterministic in-box, in-bounds 14-D Sobol vectors (matches baseline_mu_64 if available)."""
     if BASELINE_NPZ.exists() and n == 64 and seed == 11:
-        return np.load(BASELINE_NPZ)["thetas"]
+        with np.load(BASELINE_NPZ) as d:
+            return np.array(d["thetas"], copy=True)
     sob = qmc.Sobol(d=14, scramble=True, seed=seed).random(n)
     th = params.prior_transform(sob)
     th[:, 0] = 0.04 + (0.30 - 0.04) * sob[:, 0]
@@ -204,9 +205,11 @@ def test_mu_and_loglike_batch_exactness_64_emulator(thetas_64):
 
     if BASELINE_NPZ.exists():
         # Baseline NPZ was recorded prior to Picks B1 (HMcode 1-halo) and B3 (Numba background).
-        base = np.load(BASELINE_NPZ)
-        np.testing.assert_allclose(mus_b, base["mu_emu"], rtol=1e-6, atol=1e-11)
-        np.testing.assert_allclose(ll_lik_b, base["log_like_emu"], rtol=0.0, atol=1e-4)
+        with np.load(BASELINE_NPZ) as base:
+            mu_emu = np.array(base["mu_emu"], copy=True)
+            log_like_emu = np.array(base["log_like_emu"], copy=True)
+        np.testing.assert_allclose(mus_b, mu_emu, rtol=1e-6, atol=1e-11)
+        np.testing.assert_allclose(ll_lik_b, log_like_emu, rtol=0.0, atol=1e-4)
 
 
 def test_emulator_camb_background_batch_parity(thetas_64):
@@ -241,9 +244,11 @@ def test_mu_and_loglike_batch_exactness_4_camb(thetas_64):
 
     if BASELINE_NPZ.exists():
         # Baseline NPZ was recorded prior to Pick B1 (HMcode 1-halo).
-        base = np.load(BASELINE_NPZ)
-        np.testing.assert_allclose(mus_b, base["mu_camb_4"], rtol=1e-11, atol=1e-16)
-        np.testing.assert_allclose(ll_b, base["log_like_camb_4"], rtol=1e-12, atol=0.0)
+        with np.load(BASELINE_NPZ) as base:
+            mu_camb_4 = np.array(base["mu_camb_4"], copy=True)
+            log_like_camb_4 = np.array(base["log_like_camb_4"], copy=True)
+        np.testing.assert_allclose(mus_b, mu_camb_4, rtol=1e-11, atol=1e-16)
+        np.testing.assert_allclose(ll_b, log_like_camb_4, rtol=1e-12, atol=0.0)
 
 
 def test_batch_size_invariance_and_duplicates(thetas_64):

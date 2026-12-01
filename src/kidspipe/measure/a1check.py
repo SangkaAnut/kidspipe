@@ -263,9 +263,9 @@ def save_null(path, null):
 
 
 def load_null(path):
-    d = np.load(path)
-    return {"sortedD": d["sortedD"].astype(float), "method": str(d["method"]), "size": float(d["size"]),
-            "thr": dict(zip(d["thr_keys"].tolist(), d["thr_vals"].tolist()))}
+    with np.load(path) as d:
+        return {"sortedD": d["sortedD"].astype(float), "method": str(d["method"]), "size": float(d["size"]),
+                "thr": dict(zip(d["thr_keys"].tolist(), d["thr_vals"].tolist()))}
 
 
 def a1b_noise_standardised(tp_raw, tm_raw, asc, sd_frac, null=None, stat=None, thresh=None, **calib_kw):

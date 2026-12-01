@@ -117,10 +117,10 @@ def do_run(args):
         if f.exists() and not args.force:
             if pair_file_ok(f):
                 if pname(p) not in rows:        # finished earlier but not in the manifest: rebuild the row from the file
-                    d = np.load(f)
-                    rows[pname(p)] = {"seconds": float(d["seconds"]), "npairs": float(d["npairs"].sum()), "weight": float(d["weight"].sum()),
-                                      "threads": float(d["threads"]), "treecorr": str(d["treecorr_version"]),
-                                      "nobj1": float(d["nobj1"]), "nobj2": float(d["nobj2"]), "recovered_from_npz": True}
+                    with np.load(f) as d:
+                        rows[pname(p)] = {"seconds": float(d["seconds"]), "npairs": float(d["npairs"].sum()), "weight": float(d["weight"].sum()),
+                                          "threads": float(d["threads"]), "treecorr": str(d["treecorr_version"]),
+                                          "nobj1": float(d["nobj1"]), "nobj2": float(d["nobj2"]), "recovered_from_npz": True}
                     write_man()
                 print(f"[{time.time()-t0:7.0f}s] {pname(p)} exists, skipped", flush=True); continue
             print(f"[{time.time()-t0:7.0f}s] {pname(p)} exists but is unreadable/incomplete: re-measuring", flush=True)
@@ -278,15 +278,15 @@ def load_theirs(pair):
     f = THEIRS / f"xipm_bin{pair[0]}_bin{pair[1]}.npz"
     if not f.exists():
         return None
-    d = np.load(f)
-    return {"r_nom": np.asarray(d["r_nom"], float), "xip": np.asarray(d["xip_raw"], float), "xim": np.asarray(d["xim_raw"], float),
-            "npairs": np.asarray(d["npairs"], float), "weight": np.asarray(d["weight"], float)}
+    with np.load(f) as d:
+        return {"r_nom": np.asarray(d["r_nom"], float), "xip": np.asarray(d["xip_raw"], float), "xim": np.asarray(d["xim_raw"], float),
+                "npairs": np.asarray(d["npairs"], float), "weight": np.asarray(d["weight"], float)}
 
 
 def load_ours(path):
-    d = np.load(path)
-    o = {k: np.asarray(d[k], float) for k in ("r_nom", "xip", "xim", "npairs", "weight")}
-    ordered = ("pairing" in d.files and str(d["pairing"]) == "ordered") or ("fold" in d.files)
+    with np.load(path) as d:
+        o = {k: np.asarray(d[k], float) for k in ("r_nom", "xip", "xim", "npairs", "weight")}
+        ordered = ("pairing" in d.files and str(d["pairing"]) == "ordered") or ("fold" in d.files)
     return o, bool(ordered)
 
 
