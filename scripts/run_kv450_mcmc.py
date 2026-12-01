@@ -156,7 +156,11 @@ if __name__ == "__main__":
         jobs = [(i, starts[i], a.burn, a.cycles, a.seed * 1000 + i, cov0, str(outdir)) for i in range(len(starts))]
         with ctx.Pool(len(jobs), **init) as pool:
             res = pool.map(pilot_job, jobs, chunksize=1)
-        S = np.concatenate([np.load(outdir / f"pilot_c{i}.npz")["samples"] for i in range(len(jobs))])
+        parts = []
+        for i in range(len(jobs)):
+            with np.load(outdir / f"pilot_c{i}.npz") as z:
+                parts.append(np.array(z["samples"]))
+        S = np.concatenate(parts)
         covp = np.cov(S.T)
         scales = np.mean([[v for v in r["scales"].values()] for r in res], axis=0)
         np.savez(outdir / "pilot.npz", cov=covp, scales=scales, mean=S.mean(0),
@@ -166,9 +170,9 @@ if __name__ == "__main__":
                   "scales", [round(v, 3) for v in r["scales"].values()], "lp_end", round(r["lp_end"], 2), r["stats"], flush=True)
         print("pooled sd:", dict(zip(PARAM_NAMES, np.sqrt(np.diag(covp)).round(4))))
     else:
-        P = np.load(C.find(Path(a.pilot) / "pilot.npz"))
-        cov = P["cov"] * a.cov_inflate
-        scales = P["scales"]
+        with np.load(C.find(Path(a.pilot) / "pilot.npz")) as P:
+            cov = np.array(P["cov"]) * a.cov_inflate
+            scales = np.array(P["scales"])
         src = a.starts_from or a.pilot
         pfiles = C.result_glob(f"{src}/pilot_c*.npz")      # the pilot chain files themselves are not shipped (only pilot.npz)
         if not pfiles:
@@ -176,7 +180,11 @@ if __name__ == "__main__":
                              f"a tag that has them")
         nsrc = len(pfiles)
         pdir = Path(pfiles[0]).parent
-        ends = np.array([np.load(pdir / f"pilot_c{i % nsrc}.npz")["samples"][-1] for i in range(a.chains)])
+        ends_list = []
+        for i in range(a.chains):
+            with np.load(pdir / f"pilot_c{i % nsrc}.npz") as z:
+                ends_list.append(np.array(z["samples"][-1]))
+        ends = np.array(ends_list)
         jobs = [(i, ends[i], cov, scales, a.seed * 1000 + i, str(outdir), a.minutes, a.max_cycles, a.chunk, a.ckpt, a.thin, a.tune)
                 for i in range(a.chains)]
         with ctx.Pool(len(jobs), **init) as pool:

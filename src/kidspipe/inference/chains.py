@@ -316,10 +316,14 @@ def load_chain(path) -> Chain:
     """Load a chain written by :func:`save_chain` (prefers ``.npz``; falls back to the text file)."""
     pre = _prefix(path)
     if os.path.exists(pre + ".npz") and not str(path).endswith(".txt"):
-        z = np.load(pre + ".npz", allow_pickle=False)
-        return Chain(z["samples"], tuple(str(s) for s in z["names"]), z["weights"],
-                     z["log_post"] if "log_post" in z else None,
-                     z["log_like"] if "log_like" in z else None, json.loads(str(z["meta"])))
+        with np.load(pre + ".npz", allow_pickle=False) as z:
+            samples = np.array(z["samples"])
+            names = tuple(str(s) for s in z["names"])
+            weights = np.array(z["weights"])
+            log_post = np.array(z["log_post"]) if "log_post" in z else None
+            log_like = np.array(z["log_like"]) if "log_like" in z else None
+            meta = json.loads(str(z["meta"]))
+        return Chain(samples, names, weights, log_post, log_like, meta)
     with open(pre + ".txt") as fh:
         hdr = [ln[1:].strip() for ln in fh if ln.startswith("#")]
     cols = [h for h in hdr if h.startswith("columns:")][0].split(":", 1)[1].split()

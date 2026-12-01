@@ -35,6 +35,7 @@ Everything is float64 numpy; theta is the 14-vector in ``PARAM_NAMES`` order
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
@@ -243,6 +244,20 @@ class Posterior:
         self._last_theta = None      # last theta sent to the model
         self._memo_theta = None
         self._memo_val = None
+        self._memo_like_theta = None
+        self._memo_like_val = None
+        raw_model = getattr(model_mu, "model", model_mu)
+        lin_obj = getattr(raw_model, "linear", None)
+        self._slow_cap = max(int(getattr(lin_obj, "cache_size", 2) or 2), 2)
+        self._s2_cap = max(int(getattr(raw_model, "_cache_size", 2) or 2), 2)
+        self._recent_slow: OrderedDict = OrderedDict()
+        self._recent_s2: OrderedDict = OrderedDict()
+        self._blocks_ref = object()
+        self._slow_idx: tuple = ()
+        self._s2_idx: tuple = ()
+        self._fast_idx: tuple = ()
+        self._other_idx: tuple = ()
+        self._sync_block_indices()
         self.last_error: Optional[BaseException] = None
 
     def _resolve_like_kwargs(self, like_kwargs) -> dict:
@@ -308,8 +323,67 @@ class Posterior:
         return self.bounds[:, 0] + u * (self.bounds[:, 1] - self.bounds[:, 0])
 
     # ----------------------------------------------------------------- likelihood
+    def _sync_block_indices(self) -> None:
+        b = self.blocks
+        if b is self._blocks_ref:
+            return
+        self._blocks_ref = b
+        if b is None:
+            self._slow_idx = ()
+            self._s2_idx = ()
+            self._fast_idx = ()
+            self._other_idx = tuple(range(self.ndim))
+        else:
+            self._slow_idx = tuple(int(i) for i in b.slow)
+            med_idx = tuple(int(i) for i in b.medium)
+            self._fast_idx = tuple(int(i) for i in b.fast)
+            self._s2_idx = self._slow_idx + med_idx
+            covered = set(self._slow_idx) | set(med_idx) | set(self._fast_idx)
+            self._other_idx = tuple(i for i in range(self.ndim) if i not in covered)
+
+    def _classify_eval(self, t: np.ndarray) -> str:
+        self._sync_block_indices()
+        if self._last_theta is None:
+            return "slow"
+        if np.array_equal(self._last_theta, t):
+            return "same"
+        if self._other_idx:
+            last = self._last_theta
+            if any(last[i] != t[i] for i in self._other_idx):
+                return "other"
+        if self._slow_idx:
+            slow_key = tuple(float(t[i]) for i in self._slow_idx)
+            if slow_key not in self._recent_slow:
+                return "slow"
+        if self._s2_idx:
+            s2_key = tuple(float(t[i]) for i in self._s2_idx)
+            if s2_key not in self._recent_s2:
+                return "medium"
+        if self._fast_idx:
+            return "fast"
+        return "other"
+
+    def _record_recent(self, t: np.ndarray) -> None:
+        self._sync_block_indices()
+        if self._slow_idx:
+            sk = tuple(float(t[i]) for i in self._slow_idx)
+            if sk in self._recent_slow:
+                self._recent_slow.move_to_end(sk)
+            else:
+                self._recent_slow[sk] = None
+                while len(self._recent_slow) > self._slow_cap:
+                    self._recent_slow.popitem(last=False)
+        if self._s2_idx:
+            s2k = tuple(float(t[i]) for i in self._s2_idx)
+            if s2k in self._recent_s2:
+                self._recent_s2.move_to_end(s2k)
+            else:
+                self._recent_s2[s2k] = None
+                while len(self._recent_s2) > self._s2_cap:
+                    self._recent_s2.popitem(last=False)
+
     def _eval_like(self, t: np.ndarray) -> float:
-        kind = self.blocks.classify_change(self._last_theta, t)
+        kind = self._classify_eval(t)
         t0 = time.perf_counter()
         ll = -np.inf
         try:
@@ -326,6 +400,8 @@ class Posterior:
             self.last_error = e
             self.stats.n_fail += 1
             ll = -np.inf
+        if ll > -np.inf:
+            self._record_recent(t)
         self._last_theta = t.copy()
         self.stats.n_like += 1
         self.stats.by_kind_n[kind] += 1
@@ -341,9 +417,15 @@ class Posterior:
         lp = self.log_prior(t)
         if lp == -np.inf:
             res = (-np.inf, -np.inf)
+        elif self.memo and self._memo_like_theta is not None and np.array_equal(t, self._memo_like_theta):
+            self.stats.n_memo_hits += 1
+            ll = self._memo_like_val
+            res = (lp + ll, ll) if ll > -np.inf else (-np.inf, -np.inf)
         else:
             ll = self._eval_like(t)
             res = (lp + ll, ll) if ll > -np.inf else (-np.inf, -np.inf)
+            if self.memo:
+                self._memo_like_theta, self._memo_like_val = t, ll
         if self.memo:
             self._memo_theta, self._memo_val = t, res
         return res
@@ -357,10 +439,12 @@ class Posterior:
         t = np.array(theta, float).ravel()
         if not self.in_bounds(t):
             return -np.inf
-        if self.memo and self._memo_theta is not None and np.array_equal(t, self._memo_theta):
+        if self.memo and self._memo_like_theta is not None and np.array_equal(t, self._memo_like_theta):
             self.stats.n_memo_hits += 1
-            return self._memo_val[1]
+            return self._memo_like_val
         ll = self._eval_like(t)
+        if self.memo:
+            self._memo_like_theta, self._memo_like_val = t, ll
         return ll
 
     __call__ = log_post
@@ -402,6 +486,9 @@ class Posterior:
                     lls = np.where(bad, -np.inf, lls)
                 out[good_idx] = lls
                 self.stats.n_like += int(good_idx.size)
+                for row, ll_val in zip(th_good, lls):
+                    if ll_val > -np.inf:
+                        self._record_recent(row)
                 self._last_theta = th_good[-1].copy()
                 return out
             except Exception as e:  # noqa: BLE001
@@ -440,7 +527,11 @@ class Posterior:
     def reset_stats(self):
         """Zero all counters and timers and forget the memo."""
         self.stats = _Stats()
-        self._memo_theta = self._memo_val = self._last_theta = None
+        self._memo_theta = self._memo_val = None
+        self._memo_like_theta = self._memo_like_val = None
+        self._last_theta = None
+        self._recent_slow.clear()
+        self._recent_s2.clear()
 
     def timing_report(self) -> dict:
         """Counters and wall times (s) as a plain dict, incl. mean ms per model call by change kind."""

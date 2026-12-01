@@ -166,7 +166,7 @@ def adaptive_metropolis(logpost, x0, n_steps: int, n_burn: int = 2000, cov0=None
     t_adapt = 0
     i = 0
     while i < n_tot:
-        m = min(adapt_every, n_tot - i)
+        m = min(adapt_every, (n_burn - i) if i < n_burn else (n_tot - i))
         LZ = rng.standard_normal((m, d)) @ L.T
         lu = np.log(rng.uniform(size=m))
         for k in range(m):
@@ -276,7 +276,7 @@ def blocked_metropolis(logpost, x0, schedule: Sequence, n_cycles: int, n_burn_cy
     prop_b = np.zeros(nb)
     cyc = 0
     while cyc < n_tot:
-        m = min(adapt_every, n_tot - cyc)
+        m = min(adapt_every, (n_burn_cycles - cyc) if cyc < n_burn_cycles else (n_tot - cyc))
         Z = [rng.standard_normal((m * r, len(idx))) @ Ls[b].T for b, (idx, r) in enumerate(sched)]
         LU = [np.log(rng.uniform(size=m * r)) for b, (idx, r) in enumerate(sched)]
         for k in range(m):
@@ -306,10 +306,10 @@ def blocked_metropolis(logpost, x0, schedule: Sequence, n_cycles: int, n_burn_cy
             out_x[cyc + k] = x
             out_lp[cyc + k] = lp
         cyc += m
-        if cyc <= n_burn_cycles:
+        if cyc <= n_burn_cycles:   # frozen after burn-in
             w = cov_prior_weight
             C = (w * cov0 + rc.n * rc.cov()) / (w + rc.n)
-        Ls = [_safe_chol(_conditional_cov(C, idx)) for idx, _ in sched]   # frozen after burn-in
+            Ls = [_safe_chol(_conditional_cov(C, idx)) for idx, _ in sched]
     ab = {f"block{b}": acc[b] / max(prop[b], 1) for b in range(nb)}
     tot = acc.sum() / max(prop.sum(), 1)
     ab["all"] = tot
