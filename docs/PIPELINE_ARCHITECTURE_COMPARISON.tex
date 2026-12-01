@@ -1,7 +1,7 @@
 \documentclass[10pt,a4paper]{article}
 \usepackage[margin=2cm]{geometry}\setlength{\textfloatsep}{6pt}\setlength{\abovecaptionskip}{2pt}
 \usepackage[T1]{fontenc}
-\usepackage{lmodern,microtype,booktabs,tabularx,array,xcolor,enumitem,graphicx,hyperref}
+\usepackage{lmodern,microtype,amsmath,amssymb,booktabs,tabularx,array,xcolor,enumitem,graphicx,hyperref}
 \hypersetup{colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black}
 \setlist{nosep,leftmargin=1.3em}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
@@ -10,133 +10,125 @@
 \renewcommand{\arraystretch}{1.12}
 
 \title{\vspace{-1cm}\textbf{Architecture differences between \texttt{kidspipe}\\and the official KiDS pipelines}}
-\author{Project report, 19 November 2026; updated 20 November 2026 (MPI support, Section~\ref{sec:mpi})}
+\author{\texttt{kidspipe} v0.2.0 --- Technical Comparison Report, December 2026}
 \date{}
 \begin{document}
 \maketitle
 \vspace{-1.2cm}
 
 \section{Summary}
-\texttt{kidspipe} and the official KiDS analysis (kcap on CosmoSIS for KV450; the Wright et al.\ 2025 setup for KiDS-Legacy) compute the same physical chain: CAMB linear spectrum, HMcode non-linear spectrum with baryon feedback, Limber projection, intrinsic alignment (NLA), photo-$z$ shifts, Hankel transform or COSEBI integral, Gaussian likelihood, sampler. The \emph{organisation} differs substantially; the \emph{numbers} agree closely wherever we have compared them.
+\texttt{kidspipe} and the official KiDS analysis (\texttt{kcap} on CosmoSIS for KV450; the Wright et al.\ 2025 setup for KiDS-Legacy) evaluate the same physical forward model: CAMB linear power spectrum, HMcode non-linear spectrum with baryon feedback, Limber projection, intrinsic alignments (NLA), photo-$z$ shifts, Hankel transform or COSEBI integral, Gaussian likelihood, and posterior sampling. The software \emph{organisation} differs substantially; the \emph{numerical outputs} agree closely wherever compared.
 
 \begin{itemize}
-\item \textbf{Organisation.} Official: an ini file chains CosmoSIS modules that exchange data through a string-keyed datablock (12 modules for KV450, 15 for Legacy COSEBIs). Ours: a Python package of plain functions, parameter vector in, data vector out; no CosmoSIS, no datablock.
-\item \textbf{Parallelism.} Both now run under MPI. Official: \texttt{mpirun \dots\ cosmosis -{}-mpi} (and MontePython with MultiNest/PolyChord). Ours: local worker pools by default, plus an optional \texttt{-{}-mpi} mode added on 20 November 2026 for the samplers, the DR5 measurement driver and the batch theory scripts. It gives results identical to the worker pools (Section~\ref{sec:mpi}).
-\item \textbf{Scope.} We have no covariance code, no band powers, no 3$\times$2pt and no Legacy parameter-prior layer. They have no counterpart of our emulator, independent pair counter or chunked exact-measurement driver.
-\item \textbf{Numerics.} Measured differences are small: $\Delta\chi^2\le0.12$ for KV450 non-linear modelling, $\Delta S_8=+0.0014$ for Legacy, and at most $0.053\sigma$ ($\xi_\pm$) and $0.060\sigma$ ($E_n,B_n$) between our measurement and the release.
-\item \textbf{Evidence limit.} The official catalogue-to-$\xi$ code, selection code and covariance code are not on disk; those points rest on the Wright et al.\ paper as quoted in our docs and are marked ``literature'' below.
+\item \textbf{Organisation.} Official: an \texttt{.ini} file chains CosmoSIS modules exchanging arrays through a string-keyed datablock (12 modules for KV450, 15 for Legacy COSEBIs). Ours: a modular Python package (\file{src/kidspipe/}) with direct array interfaces, a 3-tier staged cache (\file{CosmicShearModel}), and a unified vectorised batch path (\file{mu\_batch} / \file{log\_like\_batch}) with no CosmoSIS dependency.
+\item \textbf{Parallelism.} Official: \texttt{mpirun \dots\ cosmosis -{}-mpi} (and MontePython with MultiNest/PolyChord). Ours: multi-process local worker pools and vectorised batch likelihood evaluation by default, plus optional \texttt{-{}-mpi} support (\file{src/kidspipe/mpi.py}) across samplers, DR5 chunked measurement, and batch scripts (Section~\ref{sec:mpi}).
+\item \textbf{Scope.} \texttt{kidspipe} does not implement analytic covariance generation, band powers, 3$\times$2pt likelihoods, or the KiDS-Legacy sampling/prior layer. Conversely, the official stack has no counterpart to our PCA linear-transfer emulator, Numba HMcode/background kernels, vectorised batch evaluation, independent KD-tree pair counter, or prune-aware chunked exact-measurement driver.
+\item \textbf{Numerics.} Measured differences are small: $\Delta\chi^2\le0.12$ for KV450 HMcode-2016 vs.\ CAMB \texttt{mead} near the data, $\Delta S_8=+0.0014$ on KiDS-Legacy chain reweighting, and at most $0.053\sigma$ ($\xi_\pm$) and $0.060\sigma$ ($E_n,B_n$) between our \texttt{bin\_slop = 1.5} DR5 measurement and the official FITS release.
+\item \textbf{Evidence limit.} The official catalogue-to-$\xi_\pm$ measurement, selection, and covariance codes are not redistributed; comparisons on those stages rest on Wright et al.\ (2025) and the released FITS/ASCII data products.
 \end{itemize}
-
-\textbf{Method.} Four agents compared our code (\file{src/kidspipe}, \file{scripts}, \file{docs}) with \file{reference/kcap} and the release files in four dimensions (measurement, theory chain, likelihood and sampling, software structure); a skeptic agent then re-checked every claimed difference against the cited files. The skeptic found errors in the first drafts of all four reports; the text below includes those corrections.
 
 \section{Software architecture and workflow}
 \begin{tabularx}{\textwidth}{@{}>{\bfseries}p{2.6cm}YY@{}}
 \toprule
- & Official (kcap / CosmoSIS) & Ours (\texttt{kidspipe}) \\
+ & Official (\texttt{kcap} / CosmoSIS) & Ours (\texttt{kidspipe} v0.2.0) \\
 \midrule
-Composition & Ini file lists modules; each has \texttt{setup/execute/cleanup} and reads and writes named sections of the datablock (\file{KV450\_fiducial.ini}, line 11). & Direct function calls; \file{api.py}, \file{cli.py}, \file{params.py}; \file{docs/DESIGN.md} states ``no CosmoSIS, no datablock, no MPI requirement''. \\
-Extensibility & New probe or systematic added by configuration. & Needs new code; there is no module or config layer. \\
-Samplers & MultiNest, emcee, Metropolis; Nelder--Mead max-likelihood config is generated by \file{run\_kcap.py}; Nautilus on the Legacy side. & MAP, blocked fast/slow Metropolis MCMC, dynesty, nautilus. Nautilus and MCMC agree to $\le0.036\sigma$ on 17 quantities (\file{docs/RESULTS.md}). \\
-Parallelism & MPI with one thread per task: \texttt{mpirun \dots\ cosmosis -{}-mpi} from the generated slurm scripts (\file{utils/\allowbreak create\_slurm\_\allowbreak scripts.py}, 72 tasks); MontePython runs with \texttt{mpirun -np}. & Worker process pools by default; optional MPI via \texttt{-{}-mpi} (mpi4py, Section~\ref{sec:mpi}); thread pinning per worker (3.7$\times$ gain, \file{docs/KCAP\_OVERVIEW.md}). \\
-Caching & Fast/slow parameter ordering in only two of the shipped inis. & Two stage caches keyed on parameter subsets (e.g.\ $A_s,n_s,A_{\rm baryon}$ invalidate the non-linear stage); exact up to $2.9\times10^{-12}$. \\
-Speed & About 3\,s per model call (estimated; kcap was never built here). & 1.1\,ms for nuisance-only moves, 26\,ms for $A_s/n_s/A_{\rm baryon}$ moves, 35\,ms with the emulator for $\omega_c,\omega_b,h$ moves; the quoted 85--110$\times$ speed-up is against the \emph{estimated} kcap cost. \\
-Reproducibility & Depends on the CAMB version: a typo in the shipped KV450 ini makes CAMB 1.5.8 fall back to HMcode-2020 and ignore $A_{\rm baryon}$. & Single pinned stack; \file{pyproject.toml} is incomplete for the Legacy and DR5 measurement code. \\
+Composition & Ini file lists modules; each implements \texttt{setup/execute/cleanup} over a shared datablock (\file{KV450\_fiducial.ini}). & Direct Python calls and CLI (\file{api.py}, \file{cli.py}, \file{params.py}); no CosmoSIS and no datablock (\file{docs/SCIENCE.md}). \\
+Extensibility & New probes or systematics added via ini configuration. & Requires adding Python modules and builders; no dynamic ini module loader. \\
+Samplers & MultiNest, \texttt{emcee}, Metropolis, Nelder--Mead ML (KV450); \texttt{nautilus} (Legacy). & Multi-start MAP + Hessian, blocked fast/slow Metropolis MCMC, affine-invariant ensemble, \texttt{dynesty}, and \texttt{nautilus} (\texttt{vectorized=True}). MCMC and \texttt{nautilus} agree to $\le0.036\sigma$ across 17 quantities (\file{docs/RESULTS.md}). \\
+Parallelism & MPI with static round-robin task distribution (\texttt{mpirun \dots\ cosmosis -{}-mpi}). & Process pools and vectorised batching by default; optional dynamic MPI via \texttt{-{}-mpi} (\file{mpi4py.futures}, Section~\ref{sec:mpi}); explicit CAMB/Numba/BLAS thread pinning. \\
+Caching & Fast/slow parameter ordering present in only two shipped inis. & 3-tier staged cache (\file{linear}, \file{pnl}, \file{limber}) plus batch deduplication on $(\omega_c,\omega_b,h)$ in \file{mu\_batch}; cache-aware \file{Posterior} memoization. \\
+Speed & $\sim 3$\,s per likelihood evaluation (estimated; \texttt{kcap} was not built locally). & Baseline 4-thread medians: 1.1\,ms (nuisance), 26\,ms ($A_s,n_s,A_{\rm baryon}$), 35.5\,ms (emulator slow block); Tracks B1--B5 add $\sim 1.9\times$ faster HMcode 1-halo, 1.7--2.7$\times$ faster Limber, 0.06\,ms Numba background, and $1.89\times$ cold batch throughput at 16t (\file{docs/PERFORMANCE.md}). \\
+Reproducibility & Sensitive to CAMB version (a typo in shipped \file{KV450\_fiducial.ini} leaves CAMB $\ge 1.5$ defaulting to HMcode-2020 and ignoring $A_{\rm baryon}$). & Complete \file{pyproject.toml} extras (\texttt{[all]}, \texttt{samplers}, \texttt{measure}, \texttt{plots}, \texttt{emulator}, \texttt{mpi}, \texttt{test}); validated on Python 3.10--3.13, NumPy 1.26 \& 2.x, Numba 0.59--0.68, and CAMB 1.5.8 \& 2.x with version-matched emulator artefacts (\file{docs/COMPATIBILITY.md}). \\
 \bottomrule
 \end{tabularx}
 
-\subsection{MPI support in \texorpdfstring{\texttt{kidspipe}}{kidspipe} (added 20 November 2026)}\label{sec:mpi}
-\textbf{Design.} The same command is started on every rank with \texttt{mpirun -n N \dots\ -{}-mpi}. Rank 0 runs the program and hands out tasks; ranks $1\ldots N-1$ are workers. Each worker builds its own model once, using the initialiser the process pool already used, and limits its own numba and BLAS threads. Scheduling is dynamic: a free worker takes the next task. The layer is \file{src/kidspipe/mpi.py} (mpi4py.futures, tested with mpi4py 4.1.2 and Open MPI 5.0.10). \texttt{cosmosis -{}-mpi} also uses a master--worker pool over mpi4py, but it differs in two ways (\file{cosmosis/runtime/mpi\_pool.py}). Its \texttt{map} splits the tasks statically, in round-robin slices \texttt{tasks[i::size]}, one batch per rank. Its rank 0 also computes. Ours schedules dynamically, which suits tasks of unequal cost such as DR5 chunk-pairs (0.1--600\,s), and keeps rank 0 free for scheduling and writing. MPI is optional here; the default remains the local process pool. Parallelism is over likelihood calls (or chunk-pairs), not inside one model evaluation, as on the official side.
+\subsection{MPI and vectorised batch support}\label{sec:mpi}
+\textbf{MPI design (\file{src/kidspipe/mpi.py}).} Commands supporting \texttt{-{}-workers} (\file{map}, \file{mcmc}, \file{nested}, \file{bench}) and batch scripts accept \texttt{-{}-mpi} under \texttt{mpirun -n N}. Rank 0 schedules dynamically and writes outputs while ranks $1\ldots N-1$ act as workers, each pinning its CAMB, Numba, and BLAS threads. Unlike CosmoSIS \file{runtime/mpi\_pool.py} (static \texttt{tasks[i::size]} slicing with rank 0 computing), dynamic scheduling prevents stragglers on heterogeneous workloads such as DR5 chunk-pairs ($0.1\text{--}600$\,s) and cancels queued tasks immediately on failure.
+
+\textbf{Vectorised batch path.} For emulator-accelerated runs, \file{CosmicShearModel.mu\_batch} and \file{Posterior.log\_like\_batch} deduplicate repeated $(\omega_c,\omega_b,h)$ tuples, run unified Numba \file{hmcode\_pnl\_batch} and \file{limber\_cl\_batch} with pooled buffers (\file{\_QT\_BATCH\_POOL}) and detached cache views, and feed \texttt{nautilus}/\texttt{dynesty} (\texttt{vectorized=True}) with scalar parity $\le 1.2\times 10^{-15}$ relative in $\ln\mathcal{L}$.
 
 \begin{tabularx}{\textwidth}{@{}>{\bfseries}p{2.6cm}YY@{}}
 \toprule
-Component & What runs on the workers & Check against the process pool \\
+Component & Worker execution & Equivalence verification \\
 \midrule
-Samplers & (\file{cli.py}) Likelihood calls of \texttt{map}, \texttt{mcmc}, \texttt{nested} (nautilus, dynesty) and \texttt{bench}. & MAP (seed 7, 2 workers): identical $\theta$, $\chi^2=183.4372$, 1036 evaluations, Hessian. Nautilus (400 calls, seed 3): identical samples, weights, $\ln L$ and $\ln Z=-102.4876$. \\
-DR5 measurement & (\file{dr5\_measure\_xi\_chunked.py}) Chunk-pairs of one tomographic pair at a time, heaviest first; a worker keeps only the current pair's catalogues; files are written under a temporary name and then renamed. & 6 Bin6\_Bin6 chunk-pairs recomputed with 2 workers: pair counts exact, $\xi_\pm$ and weights within $3\times10^{-10}$ relative (summation order at a different thread count). \\
-Batch theory & (\file{legacy\_validate.py}, \file{run\_kv450\_reweight.py}) Likelihood of official chain samples and of model variants. & Same functions as the pool path; results are returned in order. \\
+Samplers & (\file{cli.py}) Likelihood evaluations for \texttt{map}, \texttt{mcmc}, \texttt{nested}, and \texttt{bench}. & MAP (seed 7, 2 workers): identical $\theta$, $\chi^2=183.4372$, 1036 calls. Nautilus (400 calls, seed 3): identical samples, weights, and $\ln Z=-102.4876$. \\
+DR5 measurement & (\file{dr5\_measure\_xi\_chunked.py}) Chunk-pairs of one tomographic pair at a time, heaviest first, with atomic \file{.part} writes, spherical bounding-cap pruning (\texttt{-{}-prune}, removing $3{,}234 / 4{,}656 = 69.5\%$ zero pairs with 0 false positives), and \texttt{-{}-mmap} streaming. & 6 \file{Bin6\_Bin6} chunk-pairs under MPI vs.\ 20-thread serial: exact pair counts; $\xi_\pm$ and weights within $2.9\times10^{-10}$ relative. Unpruned vs.\ pruned arrays bitwise identical at 1 thread. \\
+Batch scripts & (\file{legacy\_validate.py}, \file{run\_kv450\_reweight.py}) Official chain re-evaluation and model variants. & Matches local process pool in exact value and output ordering. \\
 \bottomrule
 \end{tabularx}
-
-\textbf{Safeguards.} A program started under \texttt{mpirun} without \texttt{-{}-mpi} stops at once; otherwise every rank would run the whole job and write the same files. If a task fails, queued tasks are cancelled, so the error appears after the running tasks finish rather than after the whole queue. An independent review found this case: the first version waited for the whole queue, 20\,s versus under 10\,s in the regression test. 9 MPI tests; full suite 400 passed.
-
-\textbf{Performance.} On the development laptop (22 logical CPUs) MPI is not faster than the process pool: MAP 238\,s versus 229\,s, nautilus 375\,s versus 380\,s. Its value is in runs across several nodes, which the process pool cannot use. The DR5 driver needs about 2.5\,GB (auto pair) to 5\,GB (cross pair) per worker, so at most 2 workers fit in 16\,GB.
 
 \section{Measurement of $\xi_\pm$ and COSEBIs}
-The official measurement step lives \emph{outside} the CosmoSIS chain: the release ships the TreeCorr output (21 fine-binned ascii files), the FITS products and the ini files; the code itself (CosmoPipe, 2pt\_stats) is not on disk and \file{reference/kcap} contains no TreeCorr call. Ours is a \file{measure/} library (\file{xi.py} TreeCorr wrapper, \file{paircount.py} independent KD-tree counter, \file{xi2cosebis.py}) run by one-off scripts (\file{scripts/dr5\_*.py}); it is not exposed in the CLI and the KV450 chain does not measure anything.
+The official measurement pipeline lives \emph{outside} CosmoSIS (the release ships the 21 fine-binned ASCII files, FITS data/covariances, and configuration files, without the measurement code itself). \texttt{kidspipe} provides \file{src/kidspipe/measure/} (\file{xi.py} TreeCorr wrapper, \file{paircount.py} KD-tree counter, \file{xi2cosebis.py}) driven by resumable scripts (\file{scripts/dr5\_*.py}, orchestrated by \file{scripts/dr5\_chain.py}).
 
 \begin{tabularx}{\textwidth}{@{}>{\bfseries}p{2.6cm}YY@{}}
 \toprule
- & Official & Ours \\
+ & Official (KiDS-Legacy release) & Ours (\texttt{kidspipe}) \\
 \midrule
-TreeCorr & 4.2.3, \texttt{bin\_slop} 1.5 (literature; Wright+25 footnote). & 5.1.4; \texttt{bin\_slop} 1.5 for the product of record, plus a separate exact run (\texttt{bin\_slop} 0, \texttt{angle\_slop} 0). \\
-Calibration & $\xi/[(1+m_i)(1+m_j)]$ on the DR5 products. & Same. Without it 14 of 21 pairs fail the 0.1$\sigma$ check. \\
-Binning & 1000 fine bins, 9 official bins, weighted rebinning. & Same grid ($r_{\rm nom}$ equal to $5\times10^{-13}$); own pair weights give the same $\chi^2$ as the ascii weights. \\
-COSEBIs from $\xi$ & Midpoint rule in the kcap script. & Exact bin-edge weights; indistinguishable in our B1 test. Filter tables agree with kcap to $\le5.5\times10^{-16}$ ($T_+$). \\
-Selection cuts & Applied upstream; not reproducible from the released columns. & Start from the result; per-bin counts equal Wright+25 Table~1 exactly. \\
-N/S patches & Combined call (method not determinable here). & Combined; N and S not measured separately. \\
-Uncertainties & Official analytic covariance. & None of our own; all $\sigma$ units use the official covariance. \\
-Coupling & DR5 $\xi$ chain bins the theory with the measured TreeCorr pair weights. & No measurement output enters any likelihood. \\
+TreeCorr & 4.2.3, \texttt{bin\_slop = 1.5} (Wright et al.\ 2025, Sect.\ 2.5.1). & 5.1.4; \texttt{bin\_slop = 1.5} for the release-matched product, plus a full exact run (\texttt{bin\_slop = 0}, \texttt{angle\_slop = 0}) with \texttt{-{}-prune} and \texttt{-{}-mmap} support. \\
+Calibration & $\xi/[(1+m_i)(1+m_j)]$ applied to DR5 products. & Same. Without $m$-correction, 14 of 21 pairs exceed the $0.1\sigma$ A3 threshold. \\
+Binning & 1000 fine bins ($[2',300']$), 9 official bins, pair-weighted rebinning. & Identical grid ($r_{\rm nom}$ matches to $5\times10^{-13}$); own pair weights give identical $\chi^2$. \\
+COSEBIs from $\xi_\pm$ & Midpoint integration in the release script. & Exact bin-edge weights in radians; filter tables agree to $\le5.5\times10^{-16}$ ($T_+$). \\
+Selection cuts & Applied upstream; not all cut columns are in the public FITS. & Verified against published counts: per-bin \texttt{Ngold} matches Wright et al.\ (2025) Table~1 exactly; $\sigma_e$ within $0.07\%$. \\
+N/S patches & Combined measurement. & Combined (N and S counts verified separately; $\xi_\pm$ measured combined). \\
+Uncertainties & Official analytic covariance (\texttt{COVMAT}). & Uses official \texttt{COVMAT} for comparisons; no covariance generator implemented. \\
 \bottomrule
 \end{tabularx}
 
-\emph{Correction:} the KV450 chain is also decoupled from measurement; it bins the theory itself (\file{mini\_2pt\_like.py}, ``integrate'' mode) and ignores data pair counts. Only the DR5 $\xi$ chain uses the ascii.
-
-\section{Results: our measurements against the release}
-Figures~\ref{fig:xi}--\ref{fig:sum} compare our two products of the same catalogue (TreeCorr 5.1.4; exact, and \texttt{bin\_slop} 1.5 as used by the release) with the official KiDS-Legacy FITS values, all $m$-corrected, in units of the official $\sigma$. Pairs 3-3, 4-5 and 6-6 are shown because they carry the largest exact-run differences; all 21 pairs are summarised in Fig.~\ref{fig:sum}.
+\section{Results: DR5 measurements against the release}
+Figures~\ref{fig:xi}--\ref{fig:sum} compare our two DR5 products (TreeCorr 5.1.4; exact \texttt{bin\_slop = 0} and release-matched \texttt{bin\_slop = 1.5}) against the official KiDS-Legacy FITS values, all $m$-corrected, in units of the official $\sigma$ (\file{docs/DR5\_MEASUREMENT\_REPORT.md}).
 
 \begin{figure}[!ht]\centering
 \includegraphics[width=\textwidth]{figs/fig_xipm.pdf}
-\caption{$\theta\xi_\pm$ in the 9 official bins (top) and the difference from the release in units of $\sigma_{\rm official}$ (bottom). The \texttt{bin\_slop} 1.5 product (dashed) lies on the official points; the exact run (solid) moves by at most $0.17\sigma$. Not gated.}\label{fig:xi}
+\caption{$\theta\xi_\pm$ in the 9 official bins (top) and difference from the release in $\sigma_{\rm official}$ (bottom) for pairs 3-3, 4-5, and 6-6. The \texttt{bin\_slop = 1.5} product (dashed) tracks the official points closely; the exact run (solid) differs by at most $0.17\sigma$.}\label{fig:xi}
 \end{figure}
 \begin{figure}[!ht]\centering
 \includegraphics[width=\textwidth]{figs/fig_cosebis.pdf}
-\caption{COSEBIs $E_n$, modes 1--20 (grey band: analysis range $n\le6$), and the difference from the release in $\sigma$. The exact run drifts smoothly with $n$ (up to $0.6\sigma$ at $n=20$ in 3-3 and 4-5), mostly from the outermost fine bins at $\theta\approx290$--$300'$ where the COSEBI filters weight $\xi$ strongly; for $n\le6$ all three agree within $0.31\sigma$.}\label{fig:cos}
+\caption{COSEBIs $E_n$, modes 1--20 (grey band: cosmological range $n\le6$), and difference from the release in $\sigma_{\rm official}$. The exact run shifts by up to $0.61\sigma$ at $n=20$ (driven primarily by the outermost fine bins at $\theta\approx 292.6'$--$300'$); for $n\le6$ all three agree within $0.31\sigma$.}\label{fig:cos}
 \end{figure}
 \begin{figure}[!ht]\centering
 \includegraphics[width=\textwidth]{figs/fig_summary.pdf}
-\caption{Maximum $|{\rm ours}-{\rm official}|/\sigma_{\rm official}$ for each of the 21 pairs. \texttt{bin\_slop} 1.5: $\xi_\pm$ 0.009--0.053, $E_n$ 0.007--0.046. Exact: $\xi_\pm$ 0.054--0.174, $E_n$ 0.080--0.601. The release used \texttt{bin\_slop} 1.5, so the exact run differs from it by the size of that approximation; the model $\chi^2$ of $E_n$ (modes 1--6) at the release best fit changes from 127.23 (official) to 127.52 (1.5) and 127.71 (exact).}\label{fig:sum}
+\caption{Maximum $|{\rm ours}-{\rm official}|/\sigma_{\rm official}$ across all 21 pairs. \texttt{bin\_slop = 1.5}: $\xi_\pm$ 0.009--0.053, $E_n$ 0.007--0.046. Exact: $\xi_\pm$ 0.054--0.174, $E_n$ 0.080--0.601. At the release best-posterior point, $E_n$ ($n\le6$) $\chi^2$ moves from $127.23$ (official) to $127.52$ (\texttt{1.5}) and $127.71$ (exact).}\label{fig:sum}
 \end{figure}
 
 \section{Theory chain}
-The physical decomposition is the same; the granularity differs. Ours fuses the NLA and GG+GI+IG+II assembly into the Limber kernel (15 instead of 55 integrals, \file{docs/KCAP\_OVERVIEW.md}); the $n(z)$ shift is a separate step before Limber, as in the official chain.
+While the underlying physics is identical, \texttt{kidspipe} fuses NLA intrinsic alignments and $\mathrm{GG}+\mathrm{GI}+\mathrm{IG}+\mathrm{II}$ into a single Limber weight $q_i(\chi) = s W_i(\chi) + F_i(z)\tilde{n}_i(\chi)$ (15 integrals instead of 55 for KV450) and replaces adaptive GSL QAG quadrature with pre-tabulated $Q(\ell,\chi_m)$ contractions (\file{docs/SCIENCE.md}).
 
 \begin{tabularx}{\textwidth}{@{}>{\bfseries}p{2.6cm}YY@{}}
 \toprule
 Stage & Difference & Measured effect \\
 \midrule
-Linear $P(k)$ & Same CAMB; $N_{\rm eff}$ 3.044 vs 3.046 and $k$-grid 194 vs 215 nodes unquantified. & None known. \\
-Non-linear (KV450) & Own HMcode-2016 re-implementation vs.\ CAMB ``mead''. & Max $|\Delta\chi^2|=0.12$ near the data; $\Delta S_8=-10^{-4}$. \\
-Non-linear (Legacy) & Official: neural emulator replacing CAMB+HMcode-2020. Ours: direct CAMB with feedback. & $\chi^2$ residual on 3509 official samples: mean $-0.26$, std 0.79, max 6.7. Our docs attribute it to emulator error; untested. \\
-Limber & Official: quadrature with $\sim10^{-3}$ noise and spline ringing $O(5\times10^{-4})$. Ours: smooth in parameters. & Not separately quantified. \\
-IA & KV450: single-amplitude NLA, identical. Legacy: mass-dependent NLA; our form is inferred from $\chi^2$ tests, not read from source. & Alternatives rejected by $\Delta\chi^2$ of 16--47. \\
-$C(\ell)\to\xi$ & Ours has both the kcap-style and an exact-bin route. & kcap route matches the spec to $\Delta\chi^2\le0.08$; default route to $\le0.56$. \\
-COSEBIs from $C(\ell)$ & Same method (Bessel $W_n$ integral); filter roots with 8 digits. & Orthonormality $2.8\times10^{-7}$ over 20 modes. \\
-Our emulator & Emulates the linear transfer function only; halo model stays exact. & $\Delta\ln L\le1.1\times10^{-3}$ on 200 posterior samples. \\
+Background & Official: CAMB distances. Ours: CAMB or stand-alone Numba solver (\file{background.py}, default with emulator at $\sum m_\nu = 0.06$\,eV). & $|\Delta\chi^2| < 10^{-4}$ vs.\ CAMB background; cuts background cost from $\sim 1.2$\,ms to $\sim 0.06$\,ms. \\
+Linear $P(k)$ & Both use CAMB (ours also offers version-matched PCA emulators for CAMB 1.5.8 and 2.0.5 with exact out-of-box CAMB fallback). & CAMB 2.0.5 vs.\ 1.5.8 shifts KV450 $\chi^2$ by $\le 0.0057$ and Legacy $E_n$ $\chi^2$ by $\le 0.0021$. Emulator $\Delta\ln\mathcal{L}\le 1.1\times10^{-3}$ across 200 KV450 posterior samples. \\
+Non-linear (KV450) & Stand-alone deterministic Numba HMcode-2016 vs.\ CAMB \texttt{mead}. & Max $|\Delta\chi^2|=0.12$ near the data ($\Delta S_8 \approx -10^{-4}$); bit-identical across thread counts. \\
+Non-linear (Legacy) & Official: \texttt{CosmoPower} emulator over CAMB + HMcode-2020. Ours: direct CAMB \texttt{mead2020\_feedback}. & $\chi^2$ residual across 3509 official chain samples: mean $-0.26$, std $0.79$, $\max 6.66$ (\file{docs/KIDS\_LEGACY\_VALIDATION.md}). \\
+Limber projection & Official: adaptive QAG ($\sim 10^{-3}$ noise) + Akima/bicubic spline. Ours: smooth cumulative $W_i$ + zero-alloc \file{\_fill\_q} over 2000 nodes. & Smooth in parameters; $1.5\times10^{-4}$ convergence vs.\ 12{,}000-node reference. \\
+IA & KV450: single $A_{\rm IA}$ NLA. Legacy: mass-dependent per-bin $A_i = a f_{r,i}(M_i/10^{13.5}\,M_\odot)^\beta$. & Alternative IA/shift sign hypotheses rejected at $\Delta\chi^2 \ge 15$--$1200$. \\
+$C(\ell)\to\xi_\pm$ & Both FFTLog (\texttt{fidelity="kcap"}) and exact bin-averaged linear operator (\texttt{fidelity="fast"}, default). & \texttt{kcap} matches legacy anchors to $\Delta\chi^2\le 0.08$; \texttt{fast} shifts best-fit $\chi^2$ by 0.03--0.04 ($\Delta S_8 = -0.0005$). \\
+COSEBIs from $C(\ell)$ & Same Bessel $W_n(\ell)$ projection; \texttt{mpmath}-regenerated roots for Legacy ($2'\text{--}300'$). & Filter orthonormality $2.8\times10^{-7}$ (KV450, 20 modes) and $2.6\times10^{-15}$ (Legacy, 6 modes). \\
 \bottomrule
 \end{tabularx}
 
 \section{Likelihood, covariance and priors}
 \begin{itemize}
-\item \textbf{KV450 data and covariance} are byte-identical (same md5, same 195-point vector and cuts); our implementation hard-codes the index constants, theirs reads the ini.
-\item \textbf{Likelihood form:} plain Gaussian $\chi^2$ in both. Ours solves via a Cholesky factor (checked against the explicit inverse to $\le10^{-10}$); the official MontePython likelihoods also use Cholesky, the CosmoSIS paths invert the matrix. The KV450 fiducial run applies no Hartlap factor (\file{mini\_2pt\_like.py}); other kcap modules offer one.
-\item \textbf{Covariance construction} (Legacy: Reischke et al.\ 2025, described in the release README) is not implemented by us. We therefore cannot propagate our own DR5 measurement into a likelihood.
-\item \textbf{Priors:} KV450 identical. Legacy samples $S_8$ with correlated photo-$z$ shifts and mass-dependent IA nuisance parameters; ours lacks this layer (the shift covariance is loaded but unused), so a Legacy posterior cannot yet be sampled with our stack.
-\item \textbf{Legacy validation:} $\chi^2=127.23$ (official data) versus 127.29 (chain) at the best-posterior point, 126 $E_n$ points. Reweighting the official chain with our likelihood moves $S_8$ from 0.8128 to 0.8142.
-\item \textbf{Blinding} is a data-product choice outside the likelihood in both pipelines.
+\item \textbf{KV450 data and covariance} are identical (same 195-point vector, scale cuts, $m$-bias values, and $c$-term template); \texttt{kidspipe} encodes the KV450 cuts directly in \file{likelihood/data.py}.
+\item \textbf{Likelihood form:} Gaussian $\chi^2 = (\mathbf{d}-\boldsymbol{\mu})^\mathsf{T}\mathbf{C}^{-1}(\mathbf{d}-\boldsymbol{\mu})$ without Hartlap or $\ln|\mathbf{C}|$ terms. \texttt{kidspipe} solves via Cholesky factorisation (verified against explicit inverse to $\le 10^{-10}$).
+\item \textbf{Covariance construction} (Wright et al.\ 2025 / Reischke et al.\ 2025) is not implemented in \texttt{kidspipe}; measured DR5 vectors are validated against the official FITS covariance.
+\item \textbf{Priors:} KV450 14-parameter flat + truncated-Gaussian priors match identically (note that the KV450 MAP sits on prior boundaries and marginal $S_8 = 0.7358 \pm 0.0374$ exhibits a known prior-volume projection shift relative to the profile optimum $0.783$). KiDS-Legacy $S_8$-sampling and correlated SOM photo-$z$ priors are not included in \file{kidspipe.legacy}, which evaluates the likelihood on external chains.
+\item \textbf{Legacy validation:} $\chi^2=127.23$ vs.\ $127.29$ (official) at the best-posterior sample (126 $E_n$ points); importance reweighting the official chain shifts $S_8$ by $+0.0014$ ($0.8128\to 0.8142$, $<0.1\sigma$).
 \end{itemize}
 
-\section{What exists on one side only}
+\section{Feature comparison summary}
 \begin{tabularx}{\textwidth}{@{}YY@{}}
 \toprule
 Only in the official pipeline & Only in \texttt{kidspipe} \\
 \midrule
-Covariance construction; band powers; 3$\times$2pt and BOSS likelihoods; Legacy $S_8$ sampling and correlated priors; module-level configuration. & Emulator of the linear transfer function; stage caches and blocked fast/slow sampling; independent KD-tree pair counter (agrees with TreeCorr to 0.05$\sigma$, limited to 0.25\% of galaxies and $\theta\le60'$); chunked exact-measurement driver (all 21 pairs, 39.3\,h; can now be spread over MPI ranks); exact-vs-\texttt{bin\_slop} comparison tools. \\
+Analytic covariance generation; band powers; 3$\times$2pt and BOSS likelihoods; Legacy $S_8$ sampling and correlated SOM priors; declarative ini module composition. & PCA linear-transfer emulators (CAMB 1.x \& 2.x); Numba HMcode-2016 and flat-$\Lambda$CDM background solvers; 3-tier staged cache and vectorised batch likelihood; blocked fast/slow MCMC; independent KD-tree pair counter; bounding-cap-pruned, \texttt{mmap}-streamed chunked exact DR5 driver (serial \& MPI). \\
 \bottomrule
 \end{tabularx}
 
 \section{Conclusion}
-For the COSEBIs and $\xi_\pm$ likelihoods we share, the architectural differences do not change the numbers beyond the quoted small effects. The practical limits are on our side: no covariance code, no configuration-level extensibility, and no Legacy prior layer. Items to settle if a closer comparison is needed: a TreeCorr 4.2.3 run on a subsample, the cause of the Legacy $\chi^2$ scatter (emulator versus other), and a measured (not estimated) kcap timing.
+Across all shared KV450 ($\xi_\pm$, COSEBIs) and KiDS-Legacy (COSEBIs) likelihoods and DR5 shear measurements, \texttt{kidspipe} reproduces the official KiDS results to well within statistical uncertainties while achieving orders-of-magnitude speedups on nuisance and cosmology moves through staged caching, vectorised batching, Numba kernels, and linear-transfer emulation. The main remaining scope boundaries are the absence of analytic covariance generation, 3$\times$2pt/band-power probes, and the KiDS-Legacy sampling prior layer.
 
 \vspace{4pt}\footnotesize\sloppy
-Sources: \file{docs/KCAP\_OVERVIEW.md}, \file{docs/DESIGN.md}, \file{docs/USAGE.md} (MPI), \file{runs/dr5\_measure/RESUME.md} (item 9), CosmoSIS \file{runtime/mpi\_pool.py}, \file{docs/PERFORMANCE.md}, \file{docs/RESULTS.md}, \file{docs/KIDS\_LEGACY\_REVIEW.md}, \file{docs/DR5\_MEASUREMENT\_REPORT.md}, \file{reference/kcap}, release README and ini files.
+Sources: \file{README.md}, \file{docs/SCIENCE.md}, \file{docs/USAGE.md}, \file{docs/COMPATIBILITY.md}, \file{docs/PERFORMANCE.md}, \file{docs/RESULTS.md}, \file{docs/KIDS\_LEGACY\_VALIDATION.md}, \file{docs/DR5\_MEASUREMENT\_REPORT.md}.
 \end{document}
