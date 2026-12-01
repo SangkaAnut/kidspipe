@@ -418,6 +418,13 @@ def _exp_scale_and_s8_batch(
         s2_ref_out[j] = s2_j
 
 
+def _detach_ro(a: np.ndarray) -> np.ndarray:
+    """Return a standalone C-contiguous read-only float64 copy (``base is None``)."""
+    c = np.array(a, dtype=np.float64, copy=True, order="C")
+    c.flags.writeable = False
+    return c
+
+
 class _EmuEntry:
     __slots__ = ("k_h", "pk_ref", "pk_cb_ref", "chi", "ez", "omega_m", "omnuh2", "h", "ombh2", "omch2", "mnu",
                  "s8", "sigma8_ref")
@@ -690,9 +697,18 @@ class EmulatedLinearBackend(LinearBackend):
 
             self.stats["emu_evals"] += len(miss_keys)
             self.stats["emu_seconds"] += perf_counter() - t0
-            with self._lock:
-                if self.cache_size > 0:
-                    for key, e in new_entries[-self.cache_size:]:
+            if self.cache_size > 0:
+                to_cache = new_entries[-self.cache_size:]
+                for _, e in to_cache:
+                    e.pk_ref = _detach_ro(e.pk_ref)
+                    e.pk_cb_ref = _detach_ro(e.pk_cb_ref)
+                    if e.chi.base is not None:
+                        e.chi = _detach_ro(e.chi)
+                    if e.ez.base is not None:
+                        e.ez = _detach_ro(e.ez)
+                    e.s8.integ = _detach_ro(e.s8.integ)
+                with self._lock:
+                    for key, e in to_cache:
                         self._emu_cache[key] = e
                         self._emu_cache.move_to_end(key)
                         while len(self._emu_cache) > self.cache_size:

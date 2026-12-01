@@ -1030,22 +1030,25 @@ _DIST_CACHE_MAX = 8
 _STENCIL_CACHE_MAX = 4
 _GROWTH_CACHE_MAX = 8
 _QT_POOL_MAX = 4
+_QT_BATCH_POOL_MAX = 2
 _DIST_CACHE: OrderedDict[int, "_DistEntry"] = OrderedDict()
 _STENCIL_CACHE: OrderedDict[int, "_StencilEntry"] = OrderedDict()
 _GROWTH_CACHE: OrderedDict[int, "_GrowthEntry"] = OrderedDict()
 _QT_POOL: list[np.ndarray] = []
+_QT_BATCH_POOL: list[np.ndarray] = []
 _NEXT_DIST_ID = 0
 _NEXT_STENCIL_ID = 0
 _NEXT_GROWTH_ID = 0
 
 
 def _clear_limber_caches() -> None:
-    """Clear module-level Limber distance, stencil, growth caches, and ``_QT_POOL`` (for tests)."""
+    """Clear module-level Limber distance, stencil, growth caches, and ``_QT_POOL``/``_QT_BATCH_POOL`` (for tests)."""
     with _CACHE_LOCK:
         _DIST_CACHE.clear()
         _STENCIL_CACHE.clear()
         _GROWTH_CACHE.clear()
         _QT_POOL.clear()
+        _QT_BATCH_POOL.clear()
 
 
 def _acquire_qt(nm: int, nl: int) -> np.ndarray:
@@ -1056,6 +1059,33 @@ def _acquire_qt(nm: int, nl: int) -> np.ndarray:
             if _QT_POOL[i].shape == shape:
                 return _QT_POOL.pop(i)
     return np.empty(shape, dtype=np.float64)
+
+
+def _acquire_qt_batch(b_rows: int, nm: int, nl: int) -> np.ndarray:
+    """Pop a pooled 3-D ``Qt`` batch buffer with ``shape[0] >= b_rows`` and ``shape[1:] == (nm, nl)``, else allocate."""
+    with _CACHE_LOCK:
+        for i in range(len(_QT_BATCH_POOL) - 1, -1, -1):
+            buf = _QT_BATCH_POOL[i]
+            if buf.ndim == 3 and buf.shape[0] >= b_rows and buf.shape[1] == nm and buf.shape[2] == nl:
+                return _QT_BATCH_POOL.pop(i)
+    return np.empty((b_rows, nm, nl), dtype=np.float64)
+
+
+def _release_qt_batch(buf: np.ndarray) -> None:
+    """Return a standalone C-contiguous writeable 3-D float64 ``Qt`` batch buffer to ``_QT_BATCH_POOL``."""
+    if not (
+        isinstance(buf, np.ndarray)
+        and buf.base is None
+        and buf.dtype == np.float64
+        and buf.flags.c_contiguous
+        and buf.flags.writeable
+        and buf.ndim == 3
+        and buf.size > 0
+    ):
+        return
+    with _CACHE_LOCK:
+        if len(_QT_BATCH_POOL) < _QT_BATCH_POOL_MAX and not any(b is buf for b in _QT_BATCH_POOL):
+            _QT_BATCH_POOL.append(buf)
 
 
 def _is_poolable_qt(qt) -> bool:

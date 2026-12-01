@@ -23,7 +23,16 @@ from ..likelihood.data import N_DATA, assemble_vector
 from ..params import N_PARAM, PARAM_NAMES
 from .hankel import _PI, _PJ, HankelBinner
 from .hmcode import hmcode_pnl_batch
-from .limber import Limber, _build_limber_batch_fast, _eval_cl_batch_fast, default_ell
+from .limber import (
+    Limber,
+    _acquire_qt,
+    _acquire_qt_batch,
+    _build_limber_batch_fast,
+    _eval_cl_batch_fast,
+    _freeze,
+    _release_qt_batch,
+    default_ell,
+)
 from .linear import LinearBackend, Z_GRID_REDUCED, Z_GRID_SPEC
 from .nonlinear import eta_baryon, extend_high_k, extend_high_k_batch, get_pnl
 from .nz import load_nz
@@ -72,7 +81,7 @@ class CosmicShearModel:
         self._lock = threading.RLock()              # guards the stage caches (review: model shared between threads)
         self._tls = threading.local()               # per-thread last_derived
         self._stage2: OrderedDict = OrderedDict()   # key -> (Limber, derived dict)
-        self._wc = {}                               # n(z)-shift cache for dz tuple
+        self._wc: OrderedDict = OrderedDict()       # LRU n(z)-shift cache for dz tuple (max 64)
         self.t = {"linear": 0.0, "pnl": 0.0, "limber_power": 0.0, "limber_cl": 0.0, "hankel": 0.0}
         self.n_calls = 0
         self.last_derived = {}
@@ -127,9 +136,12 @@ class CosmicShearModel:
             nzs = self._wc.get(dz)
             if nzs is None:
                 nzs = self.nz.shifted(np.array(dz))
-                if len(self._wc) > 64:
-                    self._wc.clear()
                 self._wc[dz] = nzs
+                self._wc.move_to_end(dz)
+                while len(self._wc) > 64:
+                    self._wc.popitem(last=False)
+            else:
+                self._wc.move_to_end(dz)
         t0 = time.perf_counter()
         C = lim.cl(nzs, float(theta[_I_AIA]))
         t1 = time.perf_counter()
@@ -146,16 +158,18 @@ class CosmicShearModel:
         lim.omega_m = float(lin.omega_m)
         lim.s = float(lim_blk["s_b"][b_idx])
         lim.z_max = float(lim_blk["z_max"])
-        lim._zf = lim_blk["zf"]
-        lim._chif = lim_blk["chif_b"][b_idx]
-        lim.z = lim_blk["z_nodes"]
+        lim._zf = _freeze(lim_blk["zf"].copy())
+        lim._chif = _freeze(lim_blk["chif_b"][b_idx].copy())
+        lim.z = _freeze(lim_blk["z_nodes"].copy())
         lim.dz = float(lim_blk["dz"])
-        lim.chi = lim_blk["chi_b"][b_idx]
-        lim.dchidz = lim_blk["dchidz_b"][b_idx]
-        lim.w = lim_blk["w_nodes"]
-        lim.inv_chi = lim_blk["inv_chi_b"][b_idx]
-        lim.D = lim_blk["D_b"][b_idx]
-        lim.Qt = lim_blk["Qt_b"][b_idx].copy()
+        lim.chi = _freeze(lim_blk["chi_b"][b_idx].copy())
+        lim.dchidz = _freeze(lim_blk["dchidz_b"][b_idx].copy())
+        lim.w = _freeze(lim_blk["w_nodes"].copy())
+        lim.inv_chi = _freeze(lim_blk["inv_chi_b"][b_idx].copy())
+        lim.D = _freeze(lim_blk["D_b"][b_idx].copy())
+        qt = _acquire_qt(self._n_nodes, self.ell.size)
+        np.copyto(qt, lim_blk["Qt_b"][b_idx])
+        lim.Qt = qt
         lim._nz_cache = None
         lim._ready = True
         lim.set_nz_grid(self.nz.z)
@@ -216,6 +230,7 @@ class CosmicShearModel:
             for dz in list(unique_dz):
                 nzs = self._wc.get(dz)
                 if nzs is not None:
+                    self._wc.move_to_end(dz)
                     unique_dz[dz] = nzs
         for dz, val in list(unique_dz.items()):
             if val is None:
@@ -298,48 +313,55 @@ class CosmicShearModel:
                     else:
                         scalar_idxs.append(j)
 
-                lbs = max(1, int(limber_block_size))
-                qt_buf = np.empty((min(n_miss, lbs), self._n_nodes, nell), dtype=np.float64)
-                for _fk, idxs in fast_groups.items():
-                    z_tab = lins[idxs[0]].z_chi
-                    z_pk = lins[idxs[0]].z
-                    for s in range(0, len(idxs), lbs):
-                        blk_js = idxs[s:s + lbs]
-                        tp0 = time.perf_counter()
-                        k_b = np.stack([lins[j].k_h for j in blk_js])
-                        pnl_b = np.stack([pnls[j] for j in blk_js])
-                        k_ext_b, pnl_ext_b = extend_high_k_batch(k_b, pnl_b)
-                        chi_tab_b = np.stack([lins[j].chi for j in blk_js])
-                        om_b = np.array([lins[j].omega_m for j in blk_js], dtype=np.float64)
-                        lim_blk = _build_limber_batch_fast(
-                            chi_tab_b, z_tab, om_b, z_pk, k_ext_b, pnl_ext_b,
-                            self.ell, n_nodes=self._n_nodes, Qt_buf=qt_buf,
-                        )
-                        tp1 = time.perf_counter()
-                        t_lim_pow += tp1 - tp0
+                if fast_groups:
+                    lbs = max(1, int(limber_block_size))
+                    qt_buf = _acquire_qt_batch(min(n_miss, lbs), self._n_nodes, nell)
+                    lim_blk = None
+                    try:
+                        for _fk, idxs in fast_groups.items():
+                            z_tab = lins[idxs[0]].z_chi
+                            z_pk = lins[idxs[0]].z
+                            for s in range(0, len(idxs), lbs):
+                                blk_js = idxs[s:s + lbs]
+                                b_cur = len(blk_js)
+                                tp0 = time.perf_counter()
+                                k_b = np.stack([lins[j].k_h for j in blk_js])
+                                pnl_b = np.stack([pnls[j] for j in blk_js])
+                                k_ext_b, pnl_ext_b = extend_high_k_batch(k_b, pnl_b)
+                                chi_tab_b = np.stack([lins[j].chi for j in blk_js])
+                                om_b = np.array([lins[j].omega_m for j in blk_js], dtype=np.float64)
+                                lim_blk = _build_limber_batch_fast(
+                                    chi_tab_b, z_tab, om_b, z_pk, k_ext_b, pnl_ext_b,
+                                    self.ell, n_nodes=self._n_nodes, Qt_buf=qt_buf[:b_cur],
+                                )
+                                tp1 = time.perf_counter()
+                                t_lim_pow += tp1 - tp0
 
-                        blk_rows: list[int] = []
-                        blk_cids: list[int] = []
-                        for b_idx, j in enumerate(blk_js):
-                            uid = miss_uids[j]
-                            if j >= keep_start:
-                                lim_obj = self._make_limber_from_block(lins[j], lim_blk, b_idx)
-                                new_cache_entries[uid] = (s2_keys[uid], lim_obj, derived_by_uid[uid])
-                            for r in uid_rows[uid]:
-                                blk_rows.append(r)
-                                blk_cids.append(b_idx)
+                                blk_rows: list[int] = []
+                                blk_cids: list[int] = []
+                                for b_idx, j in enumerate(blk_js):
+                                    uid = miss_uids[j]
+                                    if j >= keep_start:
+                                        lim_obj = self._make_limber_from_block(lins[j], lim_blk, b_idx)
+                                        new_cache_entries[uid] = (s2_keys[uid], lim_obj, derived_by_uid[uid])
+                                    for r in uid_rows[uid]:
+                                        blk_rows.append(r)
+                                        blk_cids.append(b_idx)
 
-                        if blk_rows:
-                            tc0 = time.perf_counter()
-                            nzs_b = np.stack([unique_dz[row_dz[r]] for r in blk_rows])
-                            a_ia_b = np.array([float(th[r, _I_AIA]) for r in blk_rows], dtype=np.float64)
-                            c15_blk = np.empty((len(blk_rows), n_pair, nell), dtype=np.float64)
-                            _eval_cl_batch_fast(
-                                lim_blk, np.asarray(blk_cids, dtype=np.int64), nzs_b,
-                                self.nz.z, a_ia_b, om_b, c15_blk,
-                            )
-                            C15_all[blk_rows] = c15_blk
-                            t_cl_acc += time.perf_counter() - tc0
+                                if blk_rows:
+                                    tc0 = time.perf_counter()
+                                    nzs_b = np.stack([unique_dz[row_dz[r]] for r in blk_rows])
+                                    a_ia_b = np.array([float(th[r, _I_AIA]) for r in blk_rows], dtype=np.float64)
+                                    c15_blk = np.empty((len(blk_rows), n_pair, nell), dtype=np.float64)
+                                    _eval_cl_batch_fast(
+                                        lim_blk, np.asarray(blk_cids, dtype=np.int64), nzs_b,
+                                        self.nz.z, a_ia_b, om_b, c15_blk,
+                                    )
+                                    C15_all[blk_rows] = c15_blk
+                                    t_cl_acc += time.perf_counter() - tc0
+                    finally:
+                        lim_blk = None
+                        _release_qt_batch(qt_buf)
             else:
                 scalar_idxs = list(range(n_miss))
 
@@ -383,10 +405,10 @@ class CosmicShearModel:
                         while len(self._stage2) > self._cache_size:
                             self._stage2.popitem(last=False)
             for dz, nzs in unique_dz.items():
-                if dz not in self._wc:
-                    if len(self._wc) > 64:
-                        self._wc.clear()
-                    self._wc[dz] = nzs
+                self._wc[dz] = nzs
+                self._wc.move_to_end(dz)
+                while len(self._wc) > 64:
+                    self._wc.popitem(last=False)
         self.last_derived = derived_per_row[-1]
         self._tls.last_derived_batch = derived_per_row
         self.n_calls += m
@@ -407,9 +429,12 @@ class CosmicShearModel:
             nzs = self._wc.get(dz)
             if nzs is None:
                 nzs = self.nz.shifted(np.array(dz))
-                if len(self._wc) > 64:
-                    self._wc.clear()
                 self._wc[dz] = nzs
+                self._wc.move_to_end(dz)
+                while len(self._wc) > 64:
+                    self._wc.popitem(last=False)
+            else:
+                self._wc.move_to_end(dz)
         C = lim.cl(nzs, float(theta[_I_AIA]))
         return self.ell.copy(), C
 

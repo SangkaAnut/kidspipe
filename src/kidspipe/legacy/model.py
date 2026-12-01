@@ -67,6 +67,10 @@ class LegacyCosebisModel:
         self.z_nz = self.data.z_mid
         nz = np.clip(self.data.nz, 0, None)
         self.nz0 = nz / trapezoid(nz, self.z_nz, axis=-1)[:, None]
+        self._nz_splines = (
+            [CubicSpline(self.z_nz, self.nz0[i]) for i in range(N_BIN)]
+            if o.nz_interp == "cubic" else None
+        )
         self.ell = np.logspace(np.log10(o.ell_min), np.log10(o.ell_max), o.n_ell)
         self.filters = filters if filters is not None else CosebisFilters(o.tmin, o.tmax, o.n_modes, source="mpmath")
         self.M = cosebis_operator(self.ell, self.filters, o.n_modes, lmin=o.ell_min, lmax=o.lmax_int,
@@ -99,6 +103,8 @@ class LegacyCosebisModel:
         pars = camb.set_params(**kw)
         pars.Reion.Reionization = False
         pars.NonLinear = camb.model.NonLinear_pk
+        if self.nthreads is not None:
+            camb.config.ThreadNum = self.nthreads
         res = camb.get_results(pars)
         kh, zz, pk = res.get_matter_power_spectrum(minkh=o.minkh, maxkh=o.kmax_h, npoints=o.nk)
         zc = np.linspace(0.0, 6.0, 6000)
@@ -125,7 +131,9 @@ class LegacyCosebisModel:
         for i in range(N_BIN):
             zq = z - o.dz_sign * bias[i]
             if o.nz_interp == "cubic":
-                v = CubicSpline(z, self.nz0[i])(zq)          # not-a-knot cubic (scipy interp1d 'cubic' equivalent)
+                if self._nz_splines is None:
+                    self._nz_splines = [CubicSpline(z, self.nz0[i]) for i in range(N_BIN)]
+                v = self._nz_splines[i](zq)                  # not-a-knot cubic (scipy interp1d 'cubic' equivalent)
             else:
                 v = np.interp(zq, z, self.nz0[i])
             v = np.where((zq >= z[0]) & (zq <= z[-1]), v, 0.0)
