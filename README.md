@@ -2,7 +2,7 @@
 
 A pure-Python (`NumPy` + `SciPy` + `Numba` + `CAMB`) implementation of the KiDS KV450 cosmic-shear inference pipeline, extended to COSEBIs, official KiDS-Legacy validation, and a resumable DR5 shear-catalogue measurement chain — with no CosmoSIS dependency and optional MPI.
 
-> **`v0.2.0`** · Python `3.10–3.13` · NumPy `1.26 / 2.x` · CAMB `1.5.8 / 2.x` · Numba JIT (`0.59–0.68`) · Track **B1–B5** Optimised
+> **`v0.2.0`** · Python `3.10–3.13` · NumPy `1.26 / 2.x` · CAMB `1.5.8 / 2.x` · Numba JIT (`0.59–0.68`) · Track **B1–B5** Optimised · Track **C1** Hardened
 
 ---
 
@@ -11,7 +11,7 @@ A pure-Python (`NumPy` + `SciPy` + `Numba` + `CAMB`) implementation of the KiDS 
 - **KV450 Cosmic-Shear Inference:** Full 14-parameter forward model (`omch2`, `ombh2`, `h`, `n_s`, `ln_1e10_A_s`, `A_baryon`, `A_IA`, `delta_c`, `A_c`, `dz1..dz5`) to the 195-point $\xi_\pm$ Gaussian likelihood, with MAP + Hessian, blocked Metropolis MCMC, affine-invariant ensemble sampling, and nested sampling (`dynesty` / `nautilus`).
 - **COSEBIs ($E_n$):** 5- and 20-mode COSEBIs validated against staged KV450 data ([docs/COSEBIS.md](docs/COSEBIS.md)).
 - **KiDS-Legacy Validation:** End-to-end `kidspipe.legacy` COSEBIs verification against the official KiDS-Legacy release ([docs/KIDS_LEGACY_VALIDATION.md](docs/KIDS_LEGACY_VALIDATION.md)).
-- **DR5 Shear-Catalogue Measurement:** Resumable FITS extraction, TreeCorr $\xi_\pm$ across 6 tomographic bins (21 pairs) with bounding-cap chunk pruning and `mmap` streaming, COSEBIs transformation, and official-product crosschecks ([docs/DR5_MEASUREMENT_REPORT.md](docs/DR5_MEASUREMENT_REPORT.md)).
+- **DR5 Shear-Catalogue Measurement & Map Summaries:** Resumable FITS extraction, prune-aware TreeCorr $\xi_\pm$ across 6 tomographic bins (21 pairs) with bounding-cap chunk pruning and `mmap` streaming, COSEBIs transformation, official-product crosschecks ([docs/DR5_MEASUREMENT_REPORT.md](docs/DR5_MEASUREMENT_REPORT.md)), and shipped DR5 HEALPix weak-lensing map summaries (`nside` 128, 256, 1024 in [runs/dr5_maps/README.md](runs/dr5_maps/README.md)).
 
 ---
 
@@ -32,20 +32,20 @@ flowchart LR
 | [`src/kidspipe/params.py`](src/kidspipe/params.py) | Parameter names, bounds, flat + truncated-Gaussian priors, scalar & vectorised `prior_transform` / `in_bounds` |
 | [`src/kidspipe/theory/background.py`](src/kidspipe/theory/background.py) | Stand-alone Numba flat-$\Lambda$CDM background solver `compute_background` ($E(z)$, $\chi(z)$, $\Omega_m$, $\omega_{\nu}$ for $m_\nu = 0.06\,\mathrm{eV}$) |
 | [`src/kidspipe/theory/linear.py`](src/kidspipe/theory/linear.py) | CAMB wrapper with LRU cache on `(omch2, ombh2, h)` and exact $A_s / n_s$ rescaling |
-| [`src/kidspipe/theory/emulator.py`](src/kidspipe/theory/emulator.py) | Optional PCA + poly/GP transfer emulator (`linear_backend="emulator"`), cached Hermite `_Sigma8Operator`, default Numba background, batched `predict_batch` / `compute_batch`, exact-CAMB fallback |
+| [`src/kidspipe/theory/emulator.py`](src/kidspipe/theory/emulator.py) | Optional PCA + poly/GP transfer emulator (`linear_backend="emulator"`), cached Hermite `_Sigma8Operator`, default Numba background, batched `predict_batch` / `compute_batch` with detached standalone cache copies (`.base is None`), exact-CAMB fallback |
 | [`src/kidspipe/theory/hmcode.py`](src/kidspipe/theory/hmcode.py) | Stand-alone Numba HMcode-2016 `P_nl(k, z)` (`hmcode_pnl`, `hmcode_pnl_batch`; 8-accumulator deterministic `_dot`, pre-split `_fg_tab`, hoisted halo loop, low-$k$ skip) |
 | [`src/kidspipe/theory/nonlinear.py`](src/kidspipe/theory/nonlinear.py) | Non-linear dispatcher (`hmcode` or CAMB `mead`), batched `get_pnl_batch`, high-$k$ extension |
 | [`src/kidspipe/theory/nz.py`](src/kidspipe/theory/nz.py) | KV450 tomographic $n(z)$ and photo-$z$ shift helpers |
-| [`src/kidspipe/theory/limber.py`](src/kidspipe/theory/limber.py) | Lensing kernels, NLA intrinsic alignments, 15-pair Limber $C_\ell$: zero-allocation pre-indexed `_fill_q` with AVX2 1-ulp `_vexp1`, lazy cubic stencils, refcount-guarded `Qt` pool, LRU caches, batched `limber_cl_batch` |
+| [`src/kidspipe/theory/limber.py`](src/kidspipe/theory/limber.py) | Lensing kernels, NLA intrinsic alignments, 15-pair Limber $C_\ell$: zero-allocation pre-indexed `_fill_q` with AVX2 1-ulp `_vexp1`, lazy cubic stencils, refcount-guarded `Qt` pool & 3-D `_QT_BATCH_POOL`, LRU caches, batched `limber_cl_batch` |
 | [`src/kidspipe/theory/hankel.py`](src/kidspipe/theory/hankel.py) | $C_\ell \to \xi_\pm$ & angular binning (`fast` exact bin-averaged operator or `kcap` FFT + trapezoid, scalar & batch) |
 | [`src/kidspipe/theory/cosebis.py`](src/kidspipe/theory/cosebis.py) | COSEBIs $E_n$ filter functions and binned-$\xi_\pm$ projection |
-| [`src/kidspipe/theory/model.py`](src/kidspipe/theory/model.py) | `CosmicShearModel`: staged cache for `mu(theta)` and end-to-end batched `mu_batch(thetas)` |
+| [`src/kidspipe/theory/model.py`](src/kidspipe/theory/model.py) | `CosmicShearModel`: staged cache (`_stage2` detached copies + recycled `Qt`, 64-entry LRU `_wc`) for `mu(theta)` and end-to-end batched `mu_batch(thetas)` |
 | [`src/kidspipe/likelihood/`](src/kidspipe/likelihood) | Data vector, cut covariance, $c$-term & $m$-bias corrections, Cholesky $\chi^2$, scalar `log_like` & batched `log_like_batch` |
-| [`src/kidspipe/inference/`](src/kidspipe/inference) | `Posterior` (`log_like_batch`, `log_post_batch`), MAP + Hessian, blocked Metropolis / ensemble MCMC, `dynesty` / `nautilus` (`vectorized=True`) |
-| [`src/kidspipe/measure/`](src/kidspipe/measure) | DR5 catalogue `load_bin` (supports column-selective `.npz` & `mmap`), TreeCorr runner, COSEBIs estimators |
-| [`src/kidspipe/legacy/`](src/kidspipe/legacy) | KiDS-Legacy COSEBIs validation pipeline |
-| [`src/kidspipe/api.py`](src/kidspipe/api.py) | High-level builders (`build_model`, `build_likelihood`, `build_posterior`), presets, derived parameters |
-| [`src/kidspipe/cli.py`](src/kidspipe/cli.py) / [`paths.py`](src/kidspipe/paths.py) | `kidspipe` CLI entrypoint and environment-overridable path resolution |
+| [`src/kidspipe/inference/`](src/kidspipe/inference) | Cache-aware `Posterior` (`log_like` memoization, `log_like_batch`, `log_post_batch`), MAP + Hessian, exact-burn-in blocked/adaptive Metropolis & ensemble MCMC, `dynesty` / `nautilus` (`vectorized=True`), context-managed `.npz` chain I/O |
+| [`src/kidspipe/measure/`](src/kidspipe/measure) | DR5 catalogue `load_bin` (column-selective `.npz` & `mmap`), TreeCorr runner, COSEBIs estimators, closed-FD null loaders |
+| [`src/kidspipe/legacy/`](src/kidspipe/legacy) | KiDS-Legacy COSEBIs validation pipeline (precomputed cubic $n(z)$ splines, `camb.config.ThreadNum` threading) |
+| [`src/kidspipe/api.py`](src/kidspipe/api.py) | High-level builders (`build_model`, `build_likelihood`, `build_posterior`), presets, thread-safe LRU-bounded `DerivedRecorder` with batched `columns()` |
+| [`src/kidspipe/cli.py`](src/kidspipe/cli.py) / [`paths.py`](src/kidspipe/paths.py) | Python `3.10–3.13` `kidspipe` CLI entrypoint (bounded worker/parent recorder tables) and environment-overridable path resolution |
 
 ---
 
@@ -54,7 +54,7 @@ flowchart LR
 ### 1. Installation
 
 ```bash
-git clone <your-private-repo-url> kidspipe && cd kidspipe
+git clone https://github.com/SangkaAnut/kidspipe.git && cd kidspipe
 python3 -m venv .venv && source .venv/bin/activate     # optional
 pip install -e '.[all]'          # core + samplers + measure (treecorr, fitsio) + plots + emulator retraining + pytest
 kidspipe check                   # self-test (~7 s after Numba cache warmup)
@@ -112,23 +112,28 @@ python3 scripts/dr5_extract.py --from-npz --uncompressed-dir /path/to/uncompress
 
 # Bounding-cap chunk pruning is enabled by default (--prune / --no-prune); add --mmap for low RSS
 python3 scripts/dr5_measure_xi_chunked.py --mmap --bins 1,2,3,4,5,6 --threads 16
+
+# Or run the full resumable, prune-aware chain end-to-end (tracks active chunk pairs via manifest.json / chunk_caps.json)
+python3 scripts/dr5_chain.py status --mmap
+python3 scripts/dr5_chain.py exact --mmap
 ```
 
-Or run the full resumable chain end-to-end via [`scripts/dr5_chain.py`](scripts/dr5_chain.py) (see [scripts/README.md](scripts/README.md)).
+See [scripts/README.md](scripts/README.md) for the complete DR5 driver reference.
 
 ---
 
-## Performance & Optimisations (Track B1–B5)
+## Performance, Optimisations & Hardening (Tracks B1–B5, C1)
 
-### Merged Efficiency Patches on Current `main`
+### Merged Patches on Current `main`
 
-| Patch | Component & What Changed | Measured Speedup & Numerical Equivalence |
+| Patch | Component & What Changed | Measured Speedup, Memory Impact & Numerical Equivalence |
 |---|---|---|
 | **B1** | **HMcode 1-halo inner loop** (`theory/hmcode.py`): 8-accumulator deterministic `_dot`, pre-split `_fg_tab` table coordinates, hoisted halo invariants, provable low-$k$ skip | ~1.9x faster HMcode 1-halo loop; `|dP/P| < 5e-14`; bit-identical across Numba thread counts |
 | **B2** | **Limber zero-allocation `_fill_q`** (`theory/limber.py`): pre-indexed specialised kernels, AVX2 1-ulp `_vexp1`, reverse `lb` scan, lazy cubic stencils, refcount-guarded `Qt` buffer pool, thread-safe LRU caches | `1.74–1.94x` faster `limber_power` (`2.14–2.67x` warm `set_power` at 4t); constant per-call NRT allocations; `< 1.3e-14` rel diff on `Q` with identical zero masks |
 | **B3** | **Numba background & Hermite $\sigma_8$** (`theory/background.py`, `theory/emulator.py`): stand-alone Numba background solver (`background_backend="numba"` default at $m_\nu = 0.06\,\mathrm{eV}$; `"camb"` fallback) and cached cubic Hermite `_Sigma8Operator` | Cuts emulator background from ~1.2 ms (CAMB) to ~0.06 ms and removes the 16-thread scaling regression; `|Delta chi2| < 1e-4` vs CAMB background |
 | **B4** | **DR5 chunk pruning & `mmap`** (`measure/xi.py`, `scripts/dr5_extract.py`, `scripts/dr5_measure_xi_chunked.py`): spherical bounding-cap pruning (`--prune`), uncompressed `.npy` export, column-streaming `--mmap`, ref-counted `GField` cache release | Conservatively prunes `3,234 / 4,656` (`69.5%`) analytically zero chunk pairs (`0` false positives across all 21 pairs); bitwise identical TreeCorr arrays at 1 thread |
 | **B5** | **Vectorised batch pipeline** (`model.py`, `hmcode.py`, `emulator.py`, `limber.py`, `hankel.py`, `gauss.py`, `posterior.py`, `nested.py`): batch deduplication on `(omch2, ombh2, h)`, unified `hmcode_pnl_batch` (with B1) and `compute_batch` (with B3), vectorised `dynesty` / `nautilus` | Cold uncached Config `iii` (`M=64`): `1.89x` throughput speedup at 16t (`20.72` vs `10.94 eval/s`; `1.22x` at 8t); scalar `log_like` parity `<= 1.2e-15` rel (`mu` within `rtol <= 1e-13` away from `J_0` zero-crossings / `<= 7.6e-19` abs) |
+| **C1** | **Memory-hygiene & correctness hardening** (`theory/{emulator,limber,model}.py`, `legacy/model.py`, `api.py`, `cli.py`, `inference/{mcmc,posterior,chains}.py`, `measure/a1check.py`, `scripts/{dr5_chain,dr5_measure_xi_unordered,run_kv450_mcmc,run_kv450_nested}.py`): detached batch cache views (`.base is None`), `_QT_BATCH_POOL` & `_stage2` `Qt` recycling, LRU-bounded `_wc` / `DerivedRecorder` / CLI pool tables, batched `DerivedRecorder.columns()`, Python 3.10/3.11 CLI f-string fix, exact non-multiple `n_burn` covariance, cache-aware `Posterior` move classification & `log_like` memoization, precomputed legacy cubic $n(z)$ splines & `nthreads`, prune-aware `dr5_chain.py` (`--mmap`/`--no-prune`), closed `NpzFile` FDs | `_emu_cache` pinned/logical memory reduced from `8.00x` (`32.6 MB` at $M=64$, scaling to `31x–250x` at $M=256\text{–}2000$) to **`1.00x`** (`0` pinned views); `_stage2` reduced to **`1.00x`** (`0` pinned views); `102.4 MB` batch `Qt` buffer reused via pool; `125 / 125` Python files parse cleanly on Python `3.11`; `0` `ResourceWarning`s & constant `/proc/self/fd`; **bit-exact (`0.0` abs/rel)** golden parity across all 15 scalar/batch/MCMC checks |
 
 ### Cached Move Hierarchy (Pre-Optimisation Baseline Reference)
 
@@ -192,9 +197,10 @@ The repository clones and runs directly on Google Colab with persistent outputs 
 pytest -q -m "not slow"
 ```
 
-- [`tests/test_e2e.py`](tests/test_e2e.py): spec anchors, staged-cache exactness, fidelity/backend equivalence, and CLI checks. *(Note: CLI tests in `test_e2e.py` require Python >= 3.12 due to nested f-string quotes at `cli.py:601`.)*
+- [`tests/test_e2e.py`](tests/test_e2e.py): spec anchors, staged-cache exactness, fidelity/backend equivalence, and CLI checks across Python `3.10–3.13`.
 - [`tests/test_batch_vectorized.py`](tests/test_batch_vectorized.py): end-to-end vectorised batch parity (`mu_batch`, `log_like_batch`, `hmcode_pnl_batch`, nested wiring).
-- Markers: `slow` (CLI/pool smoke tests) and `timing` (wall-clock gates enabled automatically on $\ge 16$ cores or with `KIDSPIPE_TIMING_TESTS=1`; `0` disables). Tests requiring `treecorr` or `nautilus` skip when those optional extras are absent.
+- [`tests/test_memory_and_bugs.py`](tests/test_memory_and_bugs.py): regression suite covering batch cache detachment, `_QT_BATCH_POOL` / `_QT_POOL` reuse, Python `3.11` AST & CLI smoke, `DerivedRecorder` LRU & batching, non-multiple burn-in MCMC covariance, cache-aware `Posterior` stats, legacy spline parity, prune-aware `dr5_chain.py`, and zero-`ResourceWarning` `.npz` FD hygiene.
+- Markers: `slow` (CLI/pool smoke tests) and `timing` (wall-clock gates enabled automatically on $\ge 16$ cores or with `KIDSPIPE_TIMING_TESTS=1`; `0` disables). Fast suite verified at `390 passed, 9 skipped, 13 deselected` on Python `3.11.17`; tests requiring `treecorr` or `nautilus` skip when those optional extras are absent.
 
 ---
 
@@ -206,7 +212,7 @@ pytest -q -m "not slow"
 | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) & [docs/COLAB.md](docs/COLAB.md) | Supported Python / CAMB / NumPy versions and Colab workflow |
 | [docs/RESULTS.md](docs/RESULTS.md) | KV450 $\xi_\pm$ MAP, blocked MCMC, nested sampling, and sensitivity analysis |
 | [docs/COSEBIS.md](docs/COSEBIS.md) & [docs/KIDS_LEGACY_VALIDATION.md](docs/KIDS_LEGACY_VALIDATION.md) | COSEBIs validation and official KiDS-Legacy crosschecks |
-| [docs/DR5_MEASUREMENT_REPORT.md](docs/DR5_MEASUREMENT_REPORT.md) | DR5 extraction, TreeCorr $\xi_\pm$, COSEBIs, and verification gates |
+| [docs/DR5_MEASUREMENT_REPORT.md](docs/DR5_MEASUREMENT_REPORT.md) & [runs/dr5_maps/README.md](runs/dr5_maps/README.md) | DR5 extraction, TreeCorr $\xi_\pm$, COSEBIs, verification gates, and DR5 HEALPix map summaries (`nside` 128, 256, 1024) |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Baseline benchmarks, stage breakdowns, thread scaling, and accuracy budgets |
 | [docs/DESIGN.md](docs/DESIGN.md), [docs/MASTER_MATH_SPEC.md](docs/MASTER_MATH_SPEC.md), [`docs/interface_notes/`](docs/interface_notes) | Software architecture, mathematical specification, and interface decisions |
 | [data/README.md](data/README.md) & [scripts/README.md](scripts/README.md) | Shipped data inventory and driver script execution order |
@@ -250,4 +256,4 @@ Maintained by `SangkaAnut`. Implementation, optimisation, verification, and docu
 
 - **Claude:** Baseline KV450, COSEBIs, KiDS-Legacy, and DR5 pipeline, CAMB 2 / NumPy 2 compatibility, emulator artefacts, and the initial Limber `_fill_q` kernel restructure (`bf9f2cf`).
 - **Hermes Agent:** Track B1 HMcode 1-halo inner-loop optimisation (`588df04`).
-- **Gemini (Google Antigravity):** Track B2–B5 optimisations (Limber `_fill_q` v2 kernels/caches/`Qt` buffer pool, Numba background solver & Hermite $\sigma_8$ operator, DR5 bounding-cap pruning & `mmap` loading, end-to-end vectorised batch evaluation & nested-sampler wiring), Track B integration onto `main`, and documentation updates.
+- **Gemini (Google Antigravity):** Track B2–B5 optimisations (Limber `_fill_q` v2 kernels/caches/`Qt` buffer pool, Numba background solver & Hermite $\sigma_8$ operator, DR5 bounding-cap pruning & `mmap` loading, end-to-end vectorised batch evaluation & nested-sampler wiring), Track C1 correctness & memory-hygiene hardening (`c8b9aa0..bc10b39`), integration onto `main`, and documentation updates.
