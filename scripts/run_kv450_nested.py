@@ -65,7 +65,7 @@ if __name__ == "__main__":
         with mp.get_context("spawn").Pool(a.workers, initializer=_init, initargs=(a.z_grid,)) as pool:
             r = run_nautilus(loglike, prior_transform, 14, n_live=a.n_live, n_eff=a.n_eff, f_live=0.01, seed=a.seed, pool=pool,
                              filepath=str(out / "nautilus.hdf5"), resume=True, verbose=True, n_like_max=a.n_like_max, timeout=a.timeout)
-    post = C.make_post(threads=1, z_grid=a.z_grid)
+    post = _post if a.vectorized else C.make_post(threads=1, z_grid=a.z_grid)
     from kidspipe import api
     D = api.derived_columns(post, r.samples)
     np.savez(out / "nested.npz", samples=r.samples, weights=r.weights, log_like=r.log_like, derived=D)

@@ -11,6 +11,7 @@ samplers evaluate their batches over the pool.  ``--threads`` is the CAMB thread
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import json
 import math
 import os
@@ -156,11 +157,25 @@ def _add_pool_args(p):
 # worker processes
 # =============================================================================================
 _W: dict = {}
+_PARENT_TABLE_MAX = 100_000
 
 
-def _w_init(model_kw, lik_kw, nthreads):
+def _lru_put(table: OrderedDict, key, val, max_entries: int = _PARENT_TABLE_MAX) -> None:
+    if max_entries <= 0:
+        return
+    if key in table:
+        table[key] = val
+        table.move_to_end(key)
+    else:
+        table[key] = val
+        while len(table) > max_entries:
+            table.popitem(last=False)
+
+
+def _w_init(model_kw, lik_kw, nthreads, recorder_max=200_000):
     mk = dict(model_kw, nthreads=nthreads)
-    _W["post"] = api.build_posterior(api.build_model(**mk), api.build_likelihood(**lik_kw))
+    _W["post"] = api.build_posterior(api.build_model(**mk), api.build_likelihood(**lik_kw),
+                                     recorder_max=recorder_max)
 
 
 def _w_eval(theta):
@@ -212,7 +227,7 @@ class _ExecPool:
     Under ``--mpi`` it wraps the one MPI executor that ``main()`` opened for the whole command (its workers were
     initialised with the same model/likelihood options); ``close()`` then leaves that executor running."""
 
-    def __init__(self, nworkers, model_kw, lik_kw, worker_threads=1):
+    def __init__(self, nworkers, model_kw, lik_kw, worker_threads=1, recorder_max=200_000):
         if _MPI.get("ex") is not None:
             if (model_kw, lik_kw, worker_threads) != _MPI["init"]:
                 raise RuntimeError("MPI workers were initialised with different model/likelihood options than requested")
@@ -226,7 +241,8 @@ class _ExecPool:
         os.environ["NUMBA_NUM_THREADS"] = str(worker_threads)
         self.size = self._processes = int(nworkers)
         self._ex = ProcessPoolExecutor(max_workers=self.size, mp_context=mp.get_context("spawn"),
-                                       initializer=_w_init, initargs=(model_kw, lik_kw, worker_threads))
+                                       initializer=_w_init,
+                                       initargs=(model_kw, lik_kw, worker_threads, recorder_max))
 
     def map(self, func, iterable):
         items = list(iterable)
@@ -252,9 +268,11 @@ class _EvalPool(_ExecPool):
     """Pool for nautilus: ``map`` ignores the passed callable and evaluates ln L (finite) in the workers,
     recording sigma8/Omega_m/S8 in ``table`` (keyed by the 5 cosmology parameters) for free."""
 
-    def __init__(self, *a, **k):
-        super().__init__(*a, **k)
-        self.table: dict = {}
+    def __init__(self, nworkers, model_kw, lik_kw, worker_threads=1, recorder_max=64, *,
+                 max_table: int = _PARENT_TABLE_MAX):
+        super().__init__(nworkers, model_kw, lik_kw, worker_threads, recorder_max=recorder_max)
+        self.max_table = int(max_table)
+        self.table: OrderedDict = OrderedDict()
 
     def map(self, func, iterable):
         pts = [np.asarray(x, float) for x in iterable]
@@ -262,7 +280,7 @@ class _EvalPool(_ExecPool):
         out = []
         for t, (ll, d) in zip(pts, res):
             if np.isfinite(ll) and ll > BAD_LL:
-                self.table[api.DerivedRecorder._key(t)] = d
+                _lru_put(self.table, api.DerivedRecorder._key(t), d, self.max_table)
             out.append(ll)
         return out
 
@@ -598,7 +616,7 @@ def cmd_mcmc(args) -> int:
                               "n_eval": [r["n_eval"] for r in results], "chain_time_s": [r["time"] for r in results],
                               "ms_per_call_by_kind_chain0": bl["ms_per_call_by_kind"], "n_by_kind_chain0": bl["by_kind_n"],
                               "n_samples": int(len(allx)), **stats, "files": [str(npz), str(txt)]}
-        say(f"  wall {wall:.1f} s; acceptance {', '.join(f'{r['accept']:.3f}' for r in results)}")
+        say(f"  wall {wall:.1f} s; acceptance " + ", ".join(f"{r['accept']:.3f}" for r in results))
         if nch > 1 and "rhat" in stats:
             rh = stats["rhat"]
             say("  split R-hat: " + ", ".join(f"{k}={v:.3f}" for k, v in rh.items()))
@@ -621,14 +639,14 @@ def cmd_mcmc(args) -> int:
         p0 = np.array(p0)
         say(f"ensemble: {nw} walkers x {args.steps} steps, workers={args.workers}")
         t0 = time.perf_counter()
-        table = {}
+        table: OrderedDict = OrderedDict()
         if args.workers > 1:
-            with _ExecPool(args.workers, _model_kw(args), _lik_kw(args), args.worker_threads) as pool:
+            with _ExecPool(args.workers, _model_kw(args), _lik_kw(args), args.worker_threads, recorder_max=64) as pool:
                 def f(Y):
                     res = pool.map(_w_logpost, list(Y))
                     for t, (lp, d) in zip(Y, res):
                         if np.isfinite(lp):
-                            table[api.DerivedRecorder._key(t)] = d
+                            _lru_put(table, api.DerivedRecorder._key(t), d, _PARENT_TABLE_MAX)
                     return np.array([r[0] for r in res])
                 r = ensemble_sampler(f, p0, args.steps, vectorized=True, seed=args.seed)
         else:
@@ -637,7 +655,8 @@ def cmd_mcmc(args) -> int:
         burn = int(args.burn_frac * args.steps)
         flat, lp = r.flat(burn=burn)
         if table:
-            post.recorder.table.update({k: v for k, v in table.items()})
+            for k, v in table.items():
+                post.recorder._put(k, v)
         d = api.derived_columns(post, flat)
         allx = np.hstack([flat, d])
         meta = {"sampler": "ensemble", "seed": args.seed, "walkers": nw, "steps": args.steps, "burn": burn,
@@ -694,7 +713,8 @@ def cmd_nested(args) -> int:
                               verbose=not args.quiet, **kw)
         wall = time.perf_counter() - t0
         if table:
-            post.recorder.table.update(table)
+            for k, v in table.items():
+                post.recorder._put(k, v)
         samples = res.samples
         need = {api.DerivedRecorder._key(t) for t in samples} - set(post.recorder.table)
         if need and pool is not None:
@@ -706,7 +726,7 @@ def cmd_nested(args) -> int:
                 outs = _ExecPool.map(pool, _w_derived, [c for c in chunks if len(c)])
                 vals = np.vstack(outs)
                 for k, v in zip(keys, vals):
-                    post.recorder.table[k] = tuple(v)
+                    post.recorder._put(k, tuple(v))
         d = api.derived_columns(post, samples)
         lpost = res.log_post(post.log_prior)
         names = PARAM_NAMES + api.DERIVED_NAMES

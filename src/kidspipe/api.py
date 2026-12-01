@@ -19,9 +19,11 @@ fixes A_c = 1 / delta_c = 0 cannot go unnoticed.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import math
 from pathlib import Path
+import threading
 from typing import Mapping, Optional
 
 import numpy as np
@@ -160,34 +162,61 @@ class DerivedRecorder:
 
     N_KEY = 5
 
-    def __init__(self, model, max_entries: int = 2_000_000):
+    def __init__(self, model, max_entries: int = 200_000):
         self.model = model
         self.max_entries = int(max_entries)
-        self.table: dict = {}
+        self.table: OrderedDict = OrderedDict()
+        self._lock = threading.RLock()
         self.last_error: Optional[BaseException] = None
+
+    def _put(self, key, val) -> None:
+        if self.max_entries <= 0:
+            return
+        with self._lock:
+            if key in self.table:
+                self.table[key] = val
+                self.table.move_to_end(key)
+            else:
+                self.table[key] = val
+                while len(self.table) > self.max_entries:
+                    self.table.popitem(last=False)
+
+    def _get(self, key):
+        with self._lock:
+            v = self.table.get(key)
+            if v is not None:
+                self.table.move_to_end(key)
+            return v
 
     def mu(self, theta):
         mu = self.model.mu(theta)
-        if len(self.table) < self.max_entries:
+        if self.max_entries > 0:
             key = self._key(theta)
-            if key not in self.table:
-                d = self.model.last_derived
-                self.table[key] = (d["sigma8"], d["omega_m"], d["S8"])
+            with self._lock:
+                if key in self.table:
+                    self.table.move_to_end(key)
+                else:
+                    d = self.model.last_derived
+                    self._put(key, (d["sigma8"], d["omega_m"], d["S8"]))
         return mu
 
     def mu_batch(self, thetas) -> np.ndarray:
         """Batched ``theta (M, 14) -> mu (M, 195)`` recording derived quantities for every row."""
         th = np.atleast_2d(np.asarray(thetas, dtype=np.float64))
         mus = self.model.mu_batch(th)
-        batch_der = getattr(getattr(self.model, "_tls", None), "last_derived_batch", None)
-        if batch_der is not None and len(batch_der) == len(th) and len(self.table) < self.max_entries:
-            for r in range(len(th)):
-                if len(self.table) >= self.max_entries:
-                    break
-                key = self._key(th[r])
-                if key not in self.table:
-                    d = batch_der[r]
-                    self.table[key] = (d["sigma8"], d["omega_m"], d["S8"])
+        if self.max_entries > 0:
+            batch_der = getattr(getattr(self.model, "_tls", None), "last_derived_batch", None)
+            if batch_der is not None and len(batch_der) == len(th):
+                with self._lock:
+                    for r in range(len(th)):
+                        key = self._key(th[r])
+                        if key in self.table:
+                            self.table.move_to_end(key)
+                        else:
+                            d = batch_der[r]
+                            self.table[key] = (d["sigma8"], d["omega_m"], d["S8"])
+                            while len(self.table) > self.max_entries:
+                                self.table.popitem(last=False)
         return mus
 
     __call__ = mu
@@ -200,13 +229,12 @@ class DerivedRecorder:
     def lookup(self, theta) -> dict:
         """Derived quantities at theta as ``{'sigma8','omega_m','S8'}``; NaN if the point is invalid."""
         key = self._key(theta)
-        v = self.table.get(key)
+        v = self._get(key)
         if v is None:
             try:
                 lin = self.model.linear.compute(*key)
                 v = (lin.sigma8_0, lin.omega_m, lin.S8)
-                if len(self.table) < self.max_entries:
-                    self.table[key] = v
+                self._put(key, v)
             except Exception as e:      # out-of-range theta etc.
                 self.last_error = e
                 v = (math.nan, math.nan, math.nan)
@@ -214,18 +242,53 @@ class DerivedRecorder:
 
     def columns(self, thetas) -> np.ndarray:
         """(n, 3) array of (sigma8, omega_m, S8) for the rows of ``thetas``."""
-        th = np.atleast_2d(np.asarray(thetas, dtype=np.float64))
-        out = np.empty((len(th), len(DERIVED_NAMES)))
-        cache = {}
-        for i, t in enumerate(th):
-            key = self._key(t)
-            if key not in cache:
-                cache[key] = [self.lookup(t)[n] for n in DERIVED_NAMES]
+        arr = np.asarray(thetas, dtype=np.float64)
+        if arr.size == 0:
+            return np.empty((0, len(DERIVED_NAMES)), dtype=np.float64)
+        th = np.atleast_2d(arr)
+        keys = [self._key(t) for t in th]
+        cache: dict = {}
+        missing: list = []
+        seen_missing: set = set()
+        with self._lock:
+            for key in keys:
+                if key in cache or key in seen_missing:
+                    continue
+                v = self.table.get(key)
+                if v is not None:
+                    self.table.move_to_end(key)
+                    cache[key] = (float(v[0]), float(v[1]), float(v[2]))
+                else:
+                    seen_missing.add(key)
+                    missing.append(key)
+        if missing:
+            linear = getattr(self.model, "linear", None)
+            if len(missing) > 1 and hasattr(linear, "compute_batch"):
+                try:
+                    lins = linear.compute_batch(np.asarray(missing, dtype=np.float64))
+                    if len(lins) != len(missing):
+                        raise ValueError(f"compute_batch returned {len(lins)} results for {len(missing)} inputs")
+                    for key, lin in zip(missing, lins):
+                        v = (float(lin.sigma8_0), float(lin.omega_m), float(lin.S8))
+                        self._put(key, v)
+                        cache[key] = v
+                except Exception as e:
+                    self.last_error = e
+                    for key in missing:
+                        d = self.lookup(np.asarray(key, dtype=np.float64))
+                        cache[key] = tuple(d[n] for n in DERIVED_NAMES)
+            else:
+                for key in missing:
+                    d = self.lookup(np.asarray(key, dtype=np.float64))
+                    cache[key] = tuple(d[n] for n in DERIVED_NAMES)
+        out = np.empty((len(th), len(DERIVED_NAMES)), dtype=np.float64)
+        for i, key in enumerate(keys):
             out[i] = cache[key]
         return out
 
 
-def build_posterior(model=None, likelihood=None, *, memo: bool = True, record_derived: bool = True, **model_kw):
+def build_posterior(model=None, likelihood=None, *, memo: bool = True, record_derived: bool = True,
+                    recorder_max: int = 200_000, **model_kw):
     """Wire model + likelihood + params into a :class:`kidspipe.inference.Posterior`.
 
     Parameters
@@ -233,6 +296,7 @@ def build_posterior(model=None, likelihood=None, *, memo: bool = True, record_de
     model : CosmicShearModel, optional (default: ``build_model(**model_kw)``)
     likelihood : GaussianLikelihood, optional (default: ``build_likelihood()``)
     record_derived : wrap the model in a :class:`DerivedRecorder` (cheap: one dict insert per new cosmology).
+    recorder_max : maximum LRU entries retained by :class:`DerivedRecorder` (default 200_000).
 
     Returns
     -------
@@ -247,7 +311,7 @@ def build_posterior(model=None, likelihood=None, *, memo: bool = True, record_de
         raise TypeError("pass either a model instance or model keywords, not both")
     if likelihood is None:
         likelihood = build_likelihood()
-    rec = DerivedRecorder(model) if record_derived else None
+    rec = DerivedRecorder(model, max_entries=recorder_max) if record_derived else None
     blocks = ParamBlocks.from_names(PARAM_NAMES, slow=BLOCKS["slow"], medium=BLOCKS["medium"], fast=BLOCKS["fast"])
     post = Posterior(rec if rec is not None else model, likelihood, params, blocks=blocks, memo=memo)
     expected = {"A_c": "A_c", "delta_c": "delta_c"}
