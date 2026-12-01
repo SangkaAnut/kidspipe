@@ -1,0 +1,30 @@
+{
+ "nside": 128,
+ "maps": {
+  "1-6": {
+   "fwhm_arcmin": 60.0,
+   "lmax": 256,
+   "n_pix": 5502,
+   "std_kappa_E": 0.0025963806714161424,
+   "std_kappa_B": 0.00204187954523124,
+   "std_noise_E_mean": 0.0019900718676958353,
+   "std_noise_B_mean": 0.002011965641515825,
+   "std_noise_E_spread": 9.081586251879112e-05,
+   "excess_variance_E_over_noise": 0.7021554275794553,
+   "excess_variance_B_over_noise": 0.029957055968615753
+  },
+  "3-6": {
+   "fwhm_arcmin": 60.0,
+   "lmax": 256,
+   "n_pix": 5502,
+   "std_kappa_E": 0.003815522057668893,
+   "std_kappa_B": 0.0031478142651989935,
+   "std_noise_E_mean": 0.0028995077823086657,
+   "std_noise_B_mean": 0.002894217540135829,
+   "std_noise_E_spread": 0.00012944052771017125,
+   "excess_variance_E_over_noise": 0.7316470591509954,
+   "excess_variance_B_over_noise": 0.18292131106524478
+  }
+ },
+ "wall_s": 0.9
+}

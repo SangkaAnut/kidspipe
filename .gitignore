@@ -71,3 +71,9 @@ venv/
 !/runs/dr5_measure/xi_chunked/assembled/**
 !/runs/dr5_measure/xi_chunked/mpi_check_20261120/**
 /runs/dr5_measure/xi_unordered/b1.5_f32/
+
+# DR5 HEALPix lensing maps (README, checksums, JSON summaries; tarballs in GitHub Release)
+!/runs/dr5_maps/README.md
+!/runs/dr5_maps/SHA256SUMS
+!/runs/dr5_maps/nside*/*.json
+
